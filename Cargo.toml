@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/checkpoint-fsm",
+    "crates/checkpoint-fsm-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+license = "MIT"
+repository = "https://github.com/pb-commits-it/checkpoint-fsm-rs"
+authors = ["pb-commits-it"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"

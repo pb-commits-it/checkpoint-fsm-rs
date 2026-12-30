@@ -1,0 +1,623 @@
+mod bench;
+mod drill;
+mod workflows;
+
+use checkpoint_fsm::{
+    BudgetLimit, BudgetUsage, Clock, ForkMode, Journal, ReplayMode, Runner, SystemClock,
+    VirtualClock, diff_branches, replay_branch,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use workflows::{
+    AgentEvent, AgentFixWorkflow, DemoAgentExecutor, PaymentEvent, PaymentSagaWorkflow,
+};
+
+fn usage() -> &'static str {
+    "checkpoint-fsm 0.1.0 — zero-bloat typed event-sourced workflow kernel CLI\n\n\
+USAGE:\n  \
+  checkpoint-fsm demo --db <path> [--workflow agent-fix|payment-saga] [--format text|json]\n  \
+  checkpoint-fsm inspect --db <path> --run <id> [--branch main] [--at <seq>] [--format text|json]\n  \
+  checkpoint-fsm replay --db <path> --run <id> [--branch main] [--mode full|snapshot] [--format text|json]\n  \
+  checkpoint-fsm branch --db <path> --run <id> --from <br> --at <seq> --name <new> [--mode requeue|clean] [--inject <json>]\n  \
+  checkpoint-fsm diff --db <path> --run <id> <branch_a> <branch_b> [--format text|json]\n  \
+  checkpoint-fsm verify-journal --db <path> --run <id> [--format text|json]\n  \
+  checkpoint-fsm kill9-drill [--dir <path>] [--format text|json]\n  \
+  checkpoint-fsm bench [--steps 10000] [--append-iters 300] [--checkpoint-interval 16] [--dir <path>] [--format text|json]\n"
+}
+
+fn flag_val(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version") {
+        println!("checkpoint-fsm {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    let res = match sub {
+        "demo" => cmd_demo(rest),
+        "inspect" => cmd_inspect(rest),
+        "replay" => cmd_replay(rest),
+        "branch" => cmd_branch(rest),
+        "diff" => cmd_diff(rest),
+        "verify-journal" => cmd_verify(rest),
+        "kill9-drill" => cmd_kill9_drill(rest),
+        "bench" => cmd_bench(rest),
+        "_drill-worker" => drill::run_drill_worker(rest),
+        other => Err(format!("unknown subcommand '{other}'\n\n{}", usage())),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_demo(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db <path>")?;
+    let wf_name = flag_val(args, "--workflow").unwrap_or_else(|| "agent-fix".into());
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let run_id = format!("demo-{wf_name}-1");
+
+    if wf_name == "payment-saga" {
+        let wf = PaymentSagaWorkflow;
+        j.create_run(&wf, &run_id, BudgetLimit::UNLIMITED, 4, 1_700_000_000_000)
+            .map_err(|e| e.to_string())?;
+        j.append_step(
+            &wf,
+            &run_id,
+            "main",
+            &PaymentEvent::PlaceOrder {
+                order_id: "ord-100".into(),
+                sku: "nvme-kit".into(),
+                amount_cents: 89_900,
+            },
+            BudgetUsage::ZERO,
+            1_700_000_000_010,
+        )
+        .map_err(|e| e.to_string())?;
+        j.append_step(
+            &wf,
+            &run_id,
+            "main",
+            &PaymentEvent::ChargeResult {
+                ok: true,
+                receipt: Some("chg-100".into()),
+            },
+            BudgetUsage {
+                cost_micro_usd: 200,
+                input_tokens: 0,
+                output_tokens: 0,
+                wall_clock_ms: 8,
+            },
+            1_700_000_000_020,
+        )
+        .map_err(|e| e.to_string())?;
+        j.append_step(
+            &wf,
+            &run_id,
+            "main",
+            &PaymentEvent::ShipResult {
+                ok: true,
+                tracking_id: Some("trk-100".into()),
+            },
+            BudgetUsage {
+                cost_micro_usd: 150,
+                input_tokens: 0,
+                output_tokens: 0,
+                wall_clock_ms: 6,
+            },
+            1_700_000_000_030,
+        )
+        .map_err(|e| e.to_string())?;
+        j.fork_branch(
+            &run_id,
+            "main",
+            2,
+            "alt-compensate",
+            ForkMode::CleanEventFork,
+            1_700_000_000_040,
+        )
+        .map_err(|e| e.to_string())?;
+        j.append_step(
+            &wf,
+            &run_id,
+            "alt-compensate",
+            &PaymentEvent::ShipResult {
+                ok: false,
+                tracking_id: None,
+            },
+            BudgetUsage {
+                cost_micro_usd: 150,
+                input_tokens: 0,
+                output_tokens: 0,
+                wall_clock_ms: 6,
+            },
+            1_700_000_000_050,
+        )
+        .map_err(|e| e.to_string())?;
+        j.append_step(
+            &wf,
+            &run_id,
+            "alt-compensate",
+            &PaymentEvent::RefundCompleted,
+            BudgetUsage {
+                cost_micro_usd: 100,
+                input_tokens: 0,
+                output_tokens: 0,
+                wall_clock_ms: 5,
+            },
+            1_700_000_000_060,
+        )
+        .map_err(|e| e.to_string())?;
+        j.append_step(
+            &wf,
+            &run_id,
+            "alt-compensate",
+            &PaymentEvent::InventoryReleased,
+            BudgetUsage {
+                cost_micro_usd: 50,
+                input_tokens: 0,
+                output_tokens: 0,
+                wall_clock_ms: 3,
+            },
+            1_700_000_000_070,
+        )
+        .map_err(|e| e.to_string())?;
+        let diff =
+            diff_branches(&j, &wf, &run_id, "main", "alt-compensate").map_err(|e| e.to_string())?;
+        if fmt == "json" {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &json!({"run_id": run_id, "workflow": wf_name, "diff": diff})
+                )
+                .unwrap()
+            );
+        } else {
+            println!(
+                "Demo run '{run_id}' ({wf_name}) written to {db}: main={} vs alt-compensate={} (LCA seq {})",
+                diff.phase_a, diff.phase_b, diff.lca_seq
+            );
+        }
+        return Ok(());
+    }
+
+    // Default: AgentFixWorkflow with retry on main vs clean alternate plan branched at seq 1!
+    let wf = AgentFixWorkflow;
+    let limit = BudgetLimit {
+        max_cost_micro_usd: Some(500_000),
+        max_tokens: Some(50_000),
+        max_wall_clock_ms: Some(60_000),
+        max_steps: Some(32),
+    };
+    j.create_run(&wf, &run_id, limit, 4, 1_700_000_000_000)
+        .map_err(|e| e.to_string())?;
+    let clock = VirtualClock::new(1_700_000_000_100);
+    let mut exec_main = DemoAgentExecutor {
+        fail_first_verify: true,
+        strategy_tag: "retry-main".into(),
+    };
+    let mut runner = Runner::new(&j, &wf, &mut exec_main, &clock);
+    runner
+        .start_with_event(
+            &run_id,
+            "main",
+            &AgentEvent::SubmitTask {
+                task: "fix retry backoff bug".into(),
+            },
+            BudgetUsage::ZERO,
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Time-travel fork at seq 1 (right after Intake -> Planning) with a sharper plan that passes first try!
+    j.fork_branch(
+        &run_id,
+        "main",
+        1,
+        "alt-plan",
+        ForkMode::RequeueUnapplied,
+        1_700_000_001_000,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut exec_alt = DemoAgentExecutor {
+        fail_first_verify: false,
+        strategy_tag: "direct-alt".into(),
+    };
+    let mut runner_alt = Runner::new(&j, &wf, &mut exec_alt, &clock);
+    runner_alt
+        .drive_branch(&run_id, "alt-plan")
+        .map_err(|e| e.to_string())?;
+
+    let diff = diff_branches(&j, &wf, &run_id, "main", "alt-plan").map_err(|e| e.to_string())?;
+    if fmt == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"run_id": run_id, "workflow": wf_name, "diff": diff})
+            )
+            .unwrap()
+        );
+    } else {
+        println!(
+            "Demo run '{run_id}' ({wf_name}) written to {db}\n  main: seq {} ({}) | alt-plan: seq {} ({}) | LCA seq {} | cost delta {} micro-USD",
+            diff.tip_seq_a,
+            diff.phase_a,
+            diff.tip_seq_b,
+            diff.phase_b,
+            diff.lca_seq,
+            diff.budget_delta_b_minus_a.cost_micro_usd
+        );
+    }
+    Ok(())
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
+    let br_id = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+    let at_seq = flag_val(args, "--at")
+        .map(|s| s.parse::<u64>())
+        .transpose()
+        .map_err(|e| format!("bad --at: {e}"))?;
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+    let branch = j.get_branch(&run_id, &br_id).map_err(|e| e.to_string())?;
+    let history = j
+        .resolve_history(&run_id, &br_id, at_seq)
+        .map_err(|e| e.to_string())?;
+    let effects = j.list_effects(&run_id, &br_id).map_err(|e| e.to_string())?;
+
+    if fmt == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run": run, "branch": branch, "entries": history, "effects": effects
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "Run: {} ({}) | Branch: {} [{}]",
+            run.run_id,
+            run.workflow_name,
+            branch.branch_id,
+            branch.status.as_str()
+        );
+        for e in &history {
+            println!(
+                "  seq {:>3} | {:<18} | cost {:>7} uUSD | hash {}..",
+                e.seq,
+                e.phase,
+                e.budget_spent.cost_micro_usd,
+                &e.entry_hash[..12]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_replay(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
+    let br_id = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+    let mode = match flag_val(args, "--mode").as_deref() {
+        Some("snapshot") => ReplayMode::FromLatestSnapshot,
+        _ => ReplayMode::FullAudit,
+    };
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+    let val: Value = match run.workflow_name.as_str() {
+        "agent-fix" => serde_json::to_value(
+            replay_branch(&j, &AgentFixWorkflow, &run_id, &br_id, None, mode)
+                .map_err(|e| e.to_string())?,
+        )
+        .unwrap(),
+        "payment-saga" => serde_json::to_value(
+            replay_branch(&j, &PaymentSagaWorkflow, &run_id, &br_id, None, mode)
+                .map_err(|e| e.to_string())?,
+        )
+        .unwrap(),
+        other => {
+            return Err(format!(
+                "unsupported built-in workflow '{other}' for CLI replay"
+            ));
+        }
+    };
+    if fmt == "json" {
+        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+    } else {
+        println!(
+            "Replay OK: {}:{} tip={} phase={} steps_replayed={} tip_hash={}",
+            run_id,
+            br_id,
+            val["tip_seq"],
+            val["final_phase"],
+            val["steps_replayed"],
+            val["tip_hash"]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_branch(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
+    let from = flag_val(args, "--from").unwrap_or_else(|| "main".into());
+    let at_seq: u64 = flag_val(args, "--at")
+        .ok_or("missing --at")?
+        .parse()
+        .map_err(|e| format!("bad --at: {e}"))?;
+    let name = flag_val(args, "--name").ok_or("missing --name")?;
+    let mode = match flag_val(args, "--mode").as_deref() {
+        Some("requeue") => ForkMode::RequeueUnapplied,
+        _ => ForkMode::CleanEventFork,
+    };
+    let inject = flag_val(args, "--inject");
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let now = SystemClock.now_ms();
+    let br = j
+        .fork_branch(&run_id, &from, at_seq, &name, mode, now)
+        .map_err(|e| e.to_string())?;
+    if let Some(ev_raw) = inject {
+        let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+        match run.workflow_name.as_str() {
+            "agent-fix" => {
+                let ev: AgentEvent = serde_json::from_str(&ev_raw).map_err(|e| e.to_string())?;
+                j.append_step(
+                    &AgentFixWorkflow,
+                    &run_id,
+                    &name,
+                    &ev,
+                    BudgetUsage::ZERO,
+                    now + 1,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            "payment-saga" => {
+                let ev: PaymentEvent = serde_json::from_str(&ev_raw).map_err(|e| e.to_string())?;
+                j.append_step(
+                    &PaymentSagaWorkflow,
+                    &run_id,
+                    &name,
+                    &ev,
+                    BudgetUsage::ZERO,
+                    now + 1,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            other => return Err(format!("unsupported workflow '{other}'")),
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&br).unwrap());
+    Ok(())
+}
+
+fn cmd_diff(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 2;
+        } else {
+            pos.push(args[i].as_str());
+            i += 1;
+        }
+    }
+    if pos.len() < 2 {
+        return Err("diff requires <branch_a> <branch_b>".into());
+    }
+    let (br_a, br_b) = (pos[0], pos[1]);
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+    let report = match run.workflow_name.as_str() {
+        "agent-fix" => {
+            diff_branches(&j, &AgentFixWorkflow, &run_id, br_a, br_b).map_err(|e| e.to_string())?
+        }
+        "payment-saga" => diff_branches(&j, &PaymentSagaWorkflow, &run_id, br_a, br_b)
+            .map_err(|e| e.to_string())?,
+        other => return Err(format!("unsupported workflow '{other}'")),
+    };
+    if fmt == "json" {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "Diff {br_a} vs {br_b} (run {run_id}): LCA={}@{} first_div={:?} delta_cost={}uUSD delta_steps={}",
+            report.lca_branch,
+            report.lca_seq,
+            report.first_divergence_seq,
+            report.budget_delta_b_minus_a.cost_micro_usd,
+            report.budget_delta_b_minus_a.steps
+        );
+        for d in &report.tip_state_diffs {
+            println!("  {} : {:?} -> {:?}", d.path, d.left, d.right);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    j.verify_integrity().map_err(|e| e.to_string())?;
+    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+    let branches = j.list_branches(&run_id).map_err(|e| e.to_string())?;
+    let mut verified = Vec::new();
+    let verification_mode = match run.workflow_name.as_str() {
+        "agent-fix" | "payment-saga" => "full_replay",
+        _ => "chain_only",
+    };
+    for b in &branches {
+        match run.workflow_name.as_str() {
+            "agent-fix" => {
+                let r = replay_branch(
+                    &j,
+                    &AgentFixWorkflow,
+                    &run_id,
+                    &b.branch_id,
+                    None,
+                    ReplayMode::FullAudit,
+                )
+                .map_err(|e| e.to_string())?;
+                verified.push(
+                    json!({"branch": b.branch_id, "tip_seq": r.tip_seq, "tip_hash": r.tip_hash}),
+                );
+            }
+            "payment-saga" => {
+                let r = replay_branch(
+                    &j,
+                    &PaymentSagaWorkflow,
+                    &run_id,
+                    &b.branch_id,
+                    None,
+                    ReplayMode::FullAudit,
+                )
+                .map_err(|e| e.to_string())?;
+                verified.push(
+                    json!({"branch": b.branch_id, "tip_seq": r.tip_seq, "tip_hash": r.tip_hash}),
+                );
+            }
+            _ => {
+                let h = j
+                    .resolve_history(&run_id, &b.branch_id, None)
+                    .map_err(|e| e.to_string())?;
+                let tip = h.last().unwrap();
+                verified.push(
+                    json!({"branch": b.branch_id, "tip_seq": tip.seq, "tip_hash": tip.entry_hash}),
+                );
+            }
+        }
+    }
+    let out = json!({
+        "run_id": run_id,
+        "integrity": "ok",
+        "verification_mode": verification_mode,
+        "all_branches_verified": verification_mode == "full_replay",
+        "branches": verified,
+    });
+    if fmt == "json" {
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!(
+            "verify-journal OK: {} ({} branches verified, PRAGMA integrity_check=ok)",
+            run_id,
+            branches.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_kill9_drill(args: &[String]) -> Result<(), String> {
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let (dir, cleanup_dir) = match flag_val(args, "--dir") {
+        Some(d) => (PathBuf::from(d), false),
+        None => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let p = std::env::temp_dir().join(format!(
+                "checkpoint-fsm-kill9-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&p).map_err(|e| e.to_string())?;
+            (p, true)
+        }
+    };
+    let res = drill::run_kill9_drill(&dir);
+    if cleanup_dir {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let report = res?;
+    if fmt == "json" {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "Kill-9 Recovery Drill (ref state_hash={}..)",
+            &report.reference_state_hash[..16]
+        );
+        for s in &report.scenarios {
+            println!(
+                "  [{}] {:<38} sig={:?} status={:<16} dup_fx={} verified={}",
+                if s.passed { "PASS" } else { "FAIL" },
+                s.name,
+                s.killed_with_signal,
+                s.final_status,
+                s.duplicate_side_effects,
+                s.journal_verified
+            );
+        }
+    }
+    if !report.all_passed {
+        return Err("one or more kill-9 scenarios failed".into());
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let steps: u64 = flag_val(args, "--steps")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("bad --steps: {e}"))?
+        .unwrap_or(10_000);
+    let append_iters: u64 = flag_val(args, "--append-iters")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("bad --append-iters: {e}"))?
+        .unwrap_or(300);
+    let interval: u64 = flag_val(args, "--checkpoint-interval")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("bad --checkpoint-interval: {e}"))?
+        .unwrap_or(16);
+    let dir = flag_val(args, "--dir").map(PathBuf::from);
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let report = bench::run_bench(steps, append_iters, interval, dir.as_deref())?;
+    if fmt == "json" {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "checkpoint-fsm bench (steps={}, platform={}, GPU={})\n  WAL append (FULL):   {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  WAL append (NORMAL): {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  100-step run:        {:.2} ms (FULL) | {:.2} ms (NORMAL)\n  Full audit replay:   {:.2} ms ({:.0} steps/s)\n  Snapshot resume:     {:.3} ms ({} tail steps)\n  O(1) branch fork:    {:.3} ms | LCA branch diff: {:.3} ms\n  Binary size:         {} bytes | Peak RSS: {:?} KiB",
+            report.steps,
+            report.platform,
+            report.gpu_measured,
+            report.append_full_commits_per_sec,
+            report.append_full_median_ms,
+            report.append_full_p95_ms,
+            report.append_normal_commits_per_sec,
+            report.append_normal_median_ms,
+            report.append_normal_p95_ms,
+            report.hundred_step_full_ms,
+            report.hundred_step_normal_ms,
+            report.full_replay_ms,
+            report.pure_replay_steps_per_sec,
+            report.snapshot_resume_ms,
+            report.snapshot_steps_replayed,
+            report.branch_fork_ms,
+            report.branch_diff_ms,
+            report.binary_size_bytes,
+            report.peak_rss_kib
+        );
+    }
+    Ok(())
+}

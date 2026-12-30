@@ -1,0 +1,31 @@
+{
+  "name": "@checkpoint-fsm/core",
+  "version": "0.1.0",
+  "description": "Zero-runtime-dependency TypeScript typed finite-state and event-sourced workflow kernel with SQLite journal parity to checkpoint-fsm-rs",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
+    "test": "node --no-warnings=ExperimentalWarning --test test/core.test.mjs test/interop.test.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  }
+}

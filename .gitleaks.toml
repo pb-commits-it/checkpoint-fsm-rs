@@ -1,0 +1,14 @@
+title = "checkpoint-fsm-rs gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore bundled font assets, SVGs, and local build caches"
+paths = [
+  '''assets/fonts/.*\.woff2$''',
+  '''assets/.*\.svg$''',
+  '''(^|/)target/''',
+  '''(^|/)\.toolchain/''',
+  '''(^|/)node_modules/''',
+]

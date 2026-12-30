@@ -1,0 +1,80 @@
+{
+  "canonical_cases": [
+    {
+      "name": "utf16_surrogate_ordering_and_controls",
+      "input": {
+        "": 2,
+        "🚀": 1,
+        "b": "line\n\t\u0000\u001f\"\\",
+        "a": [
+          9007199254740991,
+          -9007199254740991,
+          0
+        ]
+      },
+      "expected_canonical": "{\"a\":[9007199254740991,-9007199254740991,0],\"b\":\"line\\n\\t\\u0000\\u001f\\\"\\\\\",\"🚀\":1,\"\":2}",
+      "expected_state_hash": "8e6592a29674746c97bffd7b266c48ae86dda919167cfe9bf91e8cdacfd93cc9"
+    },
+    {
+      "name": "nested_objects_and_empties",
+      "input": {
+        "z": {},
+        "a": [],
+        "m": {
+          "k2": true,
+          "k1": null,
+          "k3": false
+        }
+      },
+      "expected_canonical": "{\"a\":[],\"m\":{\"k1\":null,\"k2\":true,\"k3\":false},\"z\":{}}",
+      "expected_state_hash": "a04be78cc01f683811cb8521ce09b1b08149cfcdd7705aca2722580d2bec38ca"
+    },
+    {
+      "name": "escaped_unicode_and_backslashes",
+      "input": {
+        "path": "C:\\tmp\\a\"b",
+        "ctrl": "\b\f\r"
+      },
+      "expected_canonical": "{\"ctrl\":\"\\b\\f\\r\",\"path\":\"C:\\\\tmp\\\\a\\\"b\"}",
+      "expected_state_hash": "bfe6088df79a560c15f42b88c188f8f670cbe1910e21442bddee2ae6ef39800a"
+    }
+  ],
+  "entry_vector": {
+    "run_id": "vec-1",
+    "branch_id": "main",
+    "seq": 1,
+    "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "phase": "Planning",
+    "event": {
+      "type": "SubmitTask",
+      "task": "fix"
+    },
+    "state_hash": "8e6592a29674746c97bffd7b266c48ae86dda919167cfe9bf91e8cdacfd93cc9",
+    "effects": [
+      {
+        "attempt": 1,
+        "type": "LlmPlan"
+      }
+    ],
+    "budget_spent": {
+      "cost_micro_usd": 1500,
+      "input_tokens": 100,
+      "output_tokens": 50,
+      "steps": 1,
+      "wall_clock_ms": 20
+    },
+    "expected_effects_hash": "1669101e0914562c75bae514cf920871536f129473d2cf3f364cdf9394bcf388",
+    "expected_entry_hash": "8c08a1634fa350db6a35e66e3838c32a58f81b5fee7f785edbbf036e041ced88"
+  },
+  "idempotency_vector": {
+    "run_id": "vec-1",
+    "branch_id": "main",
+    "seq": 1,
+    "effect_index": 0,
+    "effect": {
+      "type": "LlmPlan",
+      "attempt": 1
+    },
+    "expected_idempotency_digest": "59942e13af1d4f869e8948380b77c131a6441f086b77aa4791734e473ff61dc7"
+  }
+}

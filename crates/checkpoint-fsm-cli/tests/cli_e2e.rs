@@ -1,0 +1,161 @@
+use serde_json::Value;
+use std::process::Command;
+use tempfile::TempDir;
+
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_checkpoint-fsm")
+}
+
+#[test]
+fn cli_kill9_drill_proves_all_seven_real_sigkill_scenarios() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(cli_bin())
+        .args([
+            "kill9-drill",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("spawn checkpoint-fsm kill9-drill");
+    assert!(
+        out.status.success(),
+        "kill9-drill failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid json report");
+    let scenarios = report["scenarios"].as_array().expect("scenarios array");
+    assert_eq!(
+        scenarios.len(),
+        7,
+        "expected all 7 SIGKILL cutpoint scenarios"
+    );
+    for sc in scenarios {
+        assert_eq!(sc["passed"], Value::Bool(true), "scenario failed: {sc}");
+        assert_eq!(
+            sc["killed_with_signal"],
+            Value::from(9),
+            "must assert real SIGKILL (9): {sc}"
+        );
+        assert_eq!(
+            sc["duplicate_side_effects"],
+            Value::from(0),
+            "zero duplicate side effects: {sc}"
+        );
+        assert_eq!(
+            sc["journal_verified"],
+            Value::Bool(true),
+            "hash chain must verify: {sc}"
+        );
+    }
+}
+
+#[test]
+fn cli_demo_inspect_replay_branch_diff_and_verify_journal_e2e() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("demo.sqlite");
+    let db_s = db.to_str().unwrap();
+
+    let run = |args: &[&str]| {
+        let o = Command::new(cli_bin()).args(args).output().unwrap();
+        assert!(
+            o.status.success(),
+            "cmd {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap()
+    };
+
+    let demo_out = run(&[
+        "demo",
+        "--db",
+        db_s,
+        "--workflow",
+        "agent-fix",
+        "--format",
+        "json",
+    ]);
+    let demo_json: Value = serde_json::from_str(&demo_out).unwrap();
+    let run_id = demo_json["run_id"].as_str().unwrap();
+
+    let verify_out = run(&[
+        "verify-journal",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "--format",
+        "json",
+    ]);
+    let verify_json: Value = serde_json::from_str(&verify_out).unwrap();
+    assert_eq!(verify_json["integrity"], Value::String("ok".into()));
+    assert_eq!(verify_json["all_branches_verified"], Value::Bool(true));
+
+    let diff_out = run(&[
+        "diff", "--db", db_s, "--run", run_id, "main", "alt-plan", "--format", "json",
+    ]);
+    let diff_json: Value = serde_json::from_str(&diff_out).unwrap();
+    assert!(diff_json["lca_seq"].as_u64().unwrap() >= 1);
+    assert!(diff_json["first_divergence_seq"].as_u64().is_some());
+
+    let insp = run(&[
+        "inspect", "--db", db_s, "--run", run_id, "--branch", "main", "--format", "json",
+    ]);
+    let insp_json: Value = serde_json::from_str(&insp).unwrap();
+    assert_eq!(
+        insp_json["branch"]["status"],
+        Value::String("completed".into())
+    );
+
+    let rep = run(&[
+        "replay", "--db", db_s, "--run", run_id, "--branch", "alt-plan", "--mode", "full",
+        "--format", "json",
+    ]);
+    let rep_json: Value = serde_json::from_str(&rep).unwrap();
+    assert_eq!(rep_json["final_phase"], Value::String("Completed".into()));
+}
+
+#[test]
+fn cli_bench_produces_structured_measured_cpu_metrics() {
+    let out = Command::new(cli_bin())
+        .args([
+            "bench",
+            "--steps",
+            "200",
+            "--append-iters",
+            "40",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("spawn checkpoint-fsm bench");
+    assert!(
+        out.status.success(),
+        "bench failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).expect("valid bench json");
+    assert!(
+        doc.get("host_load_1m").is_none(),
+        "bench JSON must not emit host_load_1m"
+    );
+    let platform = doc["platform"]
+        .as_str()
+        .expect("bench JSON must emit platform string");
+    assert!(!platform.is_empty(), "platform string must be non-empty");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(platform, "Linux x86_64");
+    assert_eq!(doc["gpu_measured"], Value::String("not measured".into()));
+    assert!(doc["append_full_commits_per_sec"].as_f64().unwrap() > 0.0);
+    assert!(doc["append_normal_commits_per_sec"].as_f64().unwrap() > 0.0);
+    assert!(doc["pure_replay_steps_per_sec"].as_f64().unwrap() > 0.0);
+    assert!(doc["snapshot_resume_ms"].as_f64().unwrap() >= 0.0);
+    assert!(doc["full_replay_ms"].as_f64().unwrap() >= 0.0);
+    assert!(doc["branch_fork_ms"].as_f64().unwrap() >= 0.0);
+    assert!(doc["branch_diff_ms"].as_f64().unwrap() >= 0.0);
+}

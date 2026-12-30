@@ -1,0 +1,14 @@
+/target/
+/.toolchain/
+/packages/checkpoint-fsm-ts/node_modules/
+/packages/checkpoint-fsm-ts/dist/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
