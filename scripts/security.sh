@@ -31,7 +31,7 @@ if [ -d "${ROOT}/assets" ]; then
   echo "==> [security] gitleaks scan of WOFF2-stripped SVG plates"
   SVG_TMP="$(mktemp -d)"
   trap 'rm -rf "${SVG_TMP}"' EXIT
-  python3 - "${ROOT}/assets" "${SVG_TMP}" <<'PY'
+  python3 -I -B - "${ROOT}/assets" "${SVG_TMP}" <<'PY'
 import re, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
@@ -61,7 +61,7 @@ if [ -f "${ROOT}/packages/checkpoint-fsm-ts/package.json" ]; then
 fi
 
 echo "==> [security] static key-header & offline-asset check"
-python3 - "${ROOT}" <<'PY'
+python3 -I -B - "${ROOT}" <<'PY'
 import re
 import subprocess
 import sys

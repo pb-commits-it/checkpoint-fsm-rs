@@ -405,4 +405,23 @@ fn cli_bench_produces_structured_measured_cpu_metrics() {
     assert!(doc["full_replay_ms"].as_f64().unwrap() >= 0.0);
     assert!(doc["branch_fork_ms"].as_f64().unwrap() >= 0.0);
     assert!(doc["branch_diff_ms"].as_f64().unwrap() >= 0.0);
+    for key in [
+        "delta_snapshot_resume_ms",
+        "snapshot_compaction_ms",
+        "snapshot_bytes_saved_pct",
+        "schema_upcast_ms",
+        "saga_rollback_ms",
+    ] {
+        let v = doc[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("missing numeric v0.2 bench metric {key}"));
+        assert!(
+            v.is_finite() && v >= 0.0,
+            "bench metric {key} must be finite and >= 0.0, got {v}"
+        );
+    }
+    assert!(
+        doc["snapshot_bytes_saved_pct"].as_f64().unwrap() > 0.0,
+        "compaction should achieve positive byte savings"
+    );
 }

@@ -1,23 +1,23 @@
 {
-  "crate_version": "0.1.0",
+  "crate_version": "0.2.0",
   "platform": "Linux x86_64",
   "gpu_measured": "not measured",
   "loc_breakdown": {
     "rust_core": {
-      "physical_lines": 1980,
-      "sloc": 1873
+      "physical_lines": 3785,
+      "sloc": 3641
     },
     "rust_cli": {
-      "physical_lines": 2304,
-      "sloc": 2176
+      "physical_lines": 3711,
+      "sloc": 3523
     },
     "rust_tests": {
-      "physical_lines": 2248,
-      "sloc": 2073
+      "physical_lines": 7451,
+      "sloc": 6906
     },
     "ts_core": {
-      "physical_lines": 1197,
-      "sloc": 1105
+      "physical_lines": 1486,
+      "sloc": 1377
     }
   },
   "rust": {
@@ -25,34 +25,39 @@
     "append_full_iters": 200,
     "append_normal_iters": 800,
     "checkpoint_interval": 16,
-    "append_full_commits_per_sec": 1197.19,
-    "append_full_median_ms": 0.809,
-    "append_full_p95_ms": 1.255,
-    "append_normal_commits_per_sec": 10870.21,
-    "append_normal_median_ms": 0.084,
-    "append_normal_p95_ms": 0.122,
-    "hundred_step_full_ms": 99.01,
-    "hundred_step_normal_ms": 20.17,
-    "full_replay_ms": 50.64,
-    "pure_replay_steps_per_sec": 197453.95,
-    "snapshot_resume_ms": 0.104,
+    "append_full_commits_per_sec": 1104.36,
+    "append_full_median_ms": 0.874,
+    "append_full_p95_ms": 1.237,
+    "append_normal_commits_per_sec": 6552.81,
+    "append_normal_median_ms": 0.135,
+    "append_normal_p95_ms": 0.23,
+    "hundred_step_full_ms": 109.04,
+    "hundred_step_normal_ms": 28.04,
+    "full_replay_ms": 58.7,
+    "pure_replay_steps_per_sec": 170352.34,
+    "snapshot_resume_ms": 0.163,
     "snapshot_steps_replayed": 15,
-    "branch_fork_ms": 0.026,
-    "branch_diff_ms": 1.987,
-    "binary_size_bytes": 2181552,
-    "peak_rss_kib": 18184,
+    "delta_snapshot_resume_ms": 0.252,
+    "snapshot_compaction_ms": 51.41,
+    "snapshot_bytes_saved_pct": 90.99,
+    "schema_upcast_ms": 6.17,
+    "saga_rollback_ms": 1.204,
+    "branch_fork_ms": 0.037,
+    "branch_diff_ms": 2.997,
+    "binary_size_bytes": 2822064,
+    "peak_rss_kib": 17544,
     "platform": "Linux x86_64",
     "gpu_measured": "not measured"
   },
   "typescript": {
     "runtime_deps": 0,
-    "dist_bytes": 65420,
-    "src_physical_lines": 1197,
-    "src_sloc": 1105,
-    "cold_import_ms": 7.38,
-    "hundred_step_full_ms": 109.82,
-    "hundred_step_normal_ms": 30.24,
-    "peak_rss_kib": 69332
+    "dist_bytes": 86508,
+    "src_physical_lines": 1486,
+    "src_sloc": 1377,
+    "cold_import_ms": 9.36,
+    "hundred_step_full_ms": 142.2,
+    "hundred_step_normal_ms": 39.01,
+    "peak_rss_kib": 70128
   },
   "langgraph_baseline": {
     "versions": {
@@ -72,13 +77,13 @@
     "peak_rss_kib": 83976
   },
   "ratios": {
-    "ts_dist_vs_langgraph_site_packages_x": 842.2,
-    "rust_bin_vs_langgraph_site_packages_x": 25.3,
-    "rust_core_loc_vs_langgraph_site_py_loc_x": 248.9,
-    "ts_core_loc_vs_langgraph_site_py_loc_x": 411.8,
-    "rust_core_loc_vs_langgraph_direct_py_loc_x": 69.4,
-    "rust_100step_full_speedup_vs_langgraph_x": 10.6,
-    "rust_100step_normal_speedup_vs_langgraph_x": 7.6,
-    "rust_rss_vs_langgraph_x": 4.6
+    "ts_dist_vs_langgraph_site_packages_x": 636.9,
+    "rust_bin_vs_langgraph_site_packages_x": 19.5,
+    "rust_core_loc_vs_langgraph_site_py_loc_x": 130.2,
+    "ts_core_loc_vs_langgraph_site_py_loc_x": 331.7,
+    "rust_core_loc_vs_langgraph_direct_py_loc_x": 36.3,
+    "rust_100step_full_speedup_vs_langgraph_x": 9.6,
+    "rust_100step_normal_speedup_vs_langgraph_x": 5.4,
+    "rust_rss_vs_langgraph_x": 4.8
   }
 }

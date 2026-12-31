@@ -1,8 +1,14 @@
+use crate::workflows::{
+    DemoTravelExecutor, TravelBookingSagaWorkflow, TravelEvent, TravelPhase,
+    build_travel_rollback_plan,
+};
 use checkpoint_fsm::{
-    BudgetLimit, BudgetUsage, ForkMode, Journal, PhaseEnum, ReplayMode, StepOutput,
-    TransitionError, Workflow, declare_edges, diff_branches, replay_branch,
+    BudgetLimit, BudgetUsage, CompactionPolicy, ForkMode, Journal, KernelError, PayloadUpcaster,
+    PhaseEnum, ReplayMode, Runner, StepOutput, TransitionError, UpcasterRegistry, VirtualClock,
+    Workflow, declare_edges, diff_branches, replay_branch, replay_branch_upcast,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -140,6 +146,168 @@ impl Workflow for BenchWorkflow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BenchStateV2 {
+    phase: BenchPhase,
+    step_count: u64,
+    checksum: u64,
+    tag: String,
+    priority: String,
+}
+
+struct BenchWorkflowV2;
+
+impl Workflow for BenchWorkflowV2 {
+    type Phase = BenchPhase;
+    type State = BenchStateV2;
+    type Event = BenchEvent;
+    type Effect = BenchEffect;
+    const STATE_SCHEMA_VERSION: u32 = 2;
+
+    fn name(&self) -> &'static str {
+        "bench-counter"
+    }
+    fn phase(state: &Self::State) -> Self::Phase {
+        state.phase
+    }
+    fn initial_state(&self) -> Self::State {
+        BenchStateV2 {
+            phase: BenchPhase::Init,
+            step_count: 0,
+            checksum: 0,
+            tag: "init".into(),
+            priority: "standard".into(),
+        }
+    }
+    fn allowed_transitions() -> &'static [(Self::Phase, Self::Phase)] {
+        BenchFsm::ALLOWED_EDGES
+    }
+    fn is_terminal(phase: Self::Phase) -> bool {
+        phase == BenchPhase::Done
+    }
+    fn step(
+        &self,
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutput<Self::State, Self::Effect>, TransitionError> {
+        let base = BenchWorkflow.step(
+            &BenchState {
+                phase: state.phase,
+                step_count: state.step_count,
+                checksum: state.checksum,
+                tag: state.tag.clone(),
+            },
+            event,
+        )?;
+        Ok(StepOutput::new(
+            BenchStateV2 {
+                phase: base.state.phase,
+                step_count: base.state.step_count,
+                checksum: base.state.checksum,
+                tag: base.state.tag,
+                priority: state.priority.clone(),
+            },
+            base.effects,
+        ))
+    }
+    fn check_invariants(&self, _state: &Self::State) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct BenchV1ToV2Upcaster;
+
+impl PayloadUpcaster for BenchV1ToV2Upcaster {
+    fn from_version(&self) -> u32 {
+        1
+    }
+    fn to_version(&self) -> u32 {
+        2
+    }
+    fn upcast_state(&self, mut state: Value) -> Result<Value, KernelError> {
+        let obj = state
+            .as_object_mut()
+            .ok_or_else(|| KernelError::InvalidInput("expected state object".into()))?;
+        obj.entry("priority".to_string())
+            .or_insert_with(|| Value::String("standard".into()));
+        Ok(state)
+    }
+    fn upcast_event(&self, event: Value) -> Result<Value, KernelError> {
+        Ok(event)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CompactBenchState {
+    phase: BenchPhase,
+    step_count: u64,
+    checksum: u64,
+    tag: String,
+    workspace_manifest: String,
+    policy_notes: String,
+}
+
+struct CompactBenchWorkflow;
+
+impl Workflow for CompactBenchWorkflow {
+    type Phase = BenchPhase;
+    type State = CompactBenchState;
+    type Event = BenchEvent;
+    type Effect = BenchEffect;
+
+    fn name(&self) -> &'static str {
+        "bench-compact"
+    }
+    fn phase(state: &Self::State) -> Self::Phase {
+        state.phase
+    }
+    fn initial_state(&self) -> Self::State {
+        CompactBenchState {
+            phase: BenchPhase::Init,
+            step_count: 0,
+            checksum: 0,
+            tag: "init".into(),
+            workspace_manifest: "crates/checkpoint-fsm/src/{budget,canonical,compaction,error,fsm,journal,lib,migration,replay,runner,saga,viz}.rs; ".repeat(12),
+            policy_notes: "deterministic-wal-outbox-strict-budget-zero-network-idempotent-compensation; ".repeat(12),
+        }
+    }
+    fn allowed_transitions() -> &'static [(Self::Phase, Self::Phase)] {
+        BenchFsm::ALLOWED_EDGES
+    }
+    fn is_terminal(phase: Self::Phase) -> bool {
+        phase == BenchPhase::Done
+    }
+    fn step(
+        &self,
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutput<Self::State, Self::Effect>, TransitionError> {
+        let base = BenchWorkflow.step(
+            &BenchState {
+                phase: state.phase,
+                step_count: state.step_count,
+                checksum: state.checksum,
+                tag: state.tag.clone(),
+            },
+            event,
+        )?;
+        Ok(StepOutput::new(
+            CompactBenchState {
+                phase: base.state.phase,
+                step_count: base.state.step_count,
+                checksum: base.state.checksum,
+                tag: base.state.tag,
+                workspace_manifest: state.workspace_manifest.clone(),
+                policy_notes: state.policy_notes.clone(),
+            },
+            base.effects,
+        ))
+    }
+    fn check_invariants(&self, _state: &Self::State) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
     pub steps: u64,
@@ -158,6 +326,11 @@ pub struct BenchReport {
     pub pure_replay_steps_per_sec: f64,
     pub snapshot_resume_ms: f64,
     pub snapshot_steps_replayed: u64,
+    pub delta_snapshot_resume_ms: f64,
+    pub snapshot_compaction_ms: f64,
+    pub snapshot_bytes_saved_pct: f64,
+    pub schema_upcast_ms: f64,
+    pub saga_rollback_ms: f64,
     pub branch_fork_ms: f64,
     pub branch_diff_ms: f64,
     pub binary_size_bytes: u64,
@@ -528,6 +701,24 @@ fn run_bench_in_dir(
     diff_times.sort_by(|a, b| a.total_cmp(b));
     let branch_diff_ms = round3(percentile(&diff_times, 0.50));
 
+    // v0.2 metric 1-3: bounded snapshot compaction, byte savings %, and delta-checkpoint resume.
+    let (snapshot_compaction_ms, snapshot_bytes_saved_pct, delta_snapshot_resume_ms) =
+        measure_compaction_and_delta_resume(
+            &dir.join("compact.sqlite"),
+            steps,
+            checkpoint_interval,
+        )?;
+
+    // v0.2 metric 4: read-only v1 -> v2 schema upcast & full-audit replay (up to 1,000 steps).
+    let schema_upcast_ms = measure_schema_upcast(
+        &dir.join("upcast.sqlite"),
+        steps.min(1_000),
+        checkpoint_interval,
+    )?;
+
+    // v0.2 metric 5: journaled LIFO saga rollback with global compensation_claims dedupe.
+    let saga_rollback_ms = measure_saga_rollback(&dir.join("saga.sqlite"))?;
+
     let binary_size_bytes = std::env::current_exe()
         .ok()
         .and_then(|p| fs::metadata(p).ok())
@@ -551,6 +742,11 @@ fn run_bench_in_dir(
         pure_replay_steps_per_sec,
         snapshot_resume_ms,
         snapshot_steps_replayed: snap_replayed,
+        delta_snapshot_resume_ms,
+        snapshot_compaction_ms,
+        snapshot_bytes_saved_pct,
+        schema_upcast_ms,
+        saga_rollback_ms,
         branch_fork_ms,
         branch_diff_ms,
         binary_size_bytes,
@@ -558,4 +754,226 @@ fn run_bench_in_dir(
         platform: current_platform(),
         gpu_measured: "not measured".into(),
     })
+}
+
+fn measure_compaction_and_delta_resume(
+    db_path: &std::path::Path,
+    steps: u64,
+    checkpoint_interval: u64,
+) -> Result<(f64, f64, f64), String> {
+    let wf = CompactBenchWorkflow;
+    let j = Journal::open(db_path).map_err(|e| e.to_string())?;
+    j.set_synchronous_normal().map_err(|e| e.to_string())?;
+    j.create_run(
+        &wf,
+        "cmp",
+        BudgetLimit::UNLIMITED,
+        checkpoint_interval,
+        1_000,
+    )
+    .map_err(|e| e.to_string())?;
+    j.append_step(
+        &wf,
+        "cmp",
+        "main",
+        &BenchEvent::Start,
+        BudgetUsage::ZERO,
+        1_001,
+    )
+    .map_err(|e| e.to_string())?;
+    for i in 1..=(steps - 2) {
+        j.append_step(
+            &wf,
+            "cmp",
+            "main",
+            &BenchEvent::Tick {
+                n: i,
+                tag: "c".into(),
+            },
+            BudgetUsage::ZERO,
+            1_001 + i,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    j.append_step(
+        &wf,
+        "cmp",
+        "main",
+        &BenchEvent::Stop,
+        BudgetUsage::ZERO,
+        1_000 + steps,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let policy = CompactionPolicy {
+        max_full_snapshots: 2,
+        preserve_fork_anchors: true,
+        convert_pruned_to_delta: true,
+    };
+    let t0 = Instant::now();
+    let crep = j
+        .compact_snapshots("cmp", "main", policy, 9_000_000)
+        .map_err(|e| e.to_string())?;
+    let compaction_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
+    let saved_pct = if crep.bytes_before > crep.bytes_after && crep.bytes_before > 0 {
+        round2(((crep.bytes_before - crep.bytes_after) as f64 / crep.bytes_before as f64) * 100.0)
+    } else {
+        0.0
+    };
+
+    let target_seq = steps.saturating_sub(1);
+    let mut delta_times = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let tr = Instant::now();
+        let rep = replay_branch(
+            &j,
+            &wf,
+            "cmp",
+            "main",
+            Some(target_seq),
+            ReplayMode::FromLatestSnapshot,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(rep.tip_seq, target_seq);
+        delta_times.push(tr.elapsed().as_secs_f64() * 1000.0);
+    }
+    delta_times.sort_by(|a, b| a.total_cmp(b));
+    Ok((
+        compaction_ms,
+        saved_pct,
+        round3(percentile(&delta_times, 0.50)),
+    ))
+}
+
+fn measure_schema_upcast(
+    db_path: &std::path::Path,
+    steps: u64,
+    checkpoint_interval: u64,
+) -> Result<f64, String> {
+    let wf_v1 = BenchWorkflow;
+    let wf_v2 = BenchWorkflowV2;
+    let j = Journal::open(db_path).map_err(|e| e.to_string())?;
+    j.set_synchronous_normal().map_err(|e| e.to_string())?;
+    j.create_run(
+        &wf_v1,
+        "up1",
+        BudgetLimit::UNLIMITED,
+        checkpoint_interval,
+        1_000,
+    )
+    .map_err(|e| e.to_string())?;
+    j.append_step(
+        &wf_v1,
+        "up1",
+        "main",
+        &BenchEvent::Start,
+        BudgetUsage::ZERO,
+        1_001,
+    )
+    .map_err(|e| e.to_string())?;
+    for i in 1..=(steps - 2) {
+        j.append_step(
+            &wf_v1,
+            "up1",
+            "main",
+            &BenchEvent::Tick {
+                n: i,
+                tag: "u".into(),
+            },
+            BudgetUsage::ZERO,
+            1_001 + i,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    j.append_step(
+        &wf_v1,
+        "up1",
+        "main",
+        &BenchEvent::Stop,
+        BudgetUsage::ZERO,
+        1_000 + steps,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut reg = UpcasterRegistry::new();
+    reg.register(Box::new(BenchV1ToV2Upcaster))
+        .map_err(|e| e.to_string())?;
+
+    let mut times = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let rep =
+            replay_branch_upcast(&j, &wf_v2, &reg, "up1", "main", None, ReplayMode::FullAudit)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(rep.report.tip_seq, steps);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    Ok(round2(percentile(&times, 0.50)))
+}
+
+fn measure_saga_rollback(db_path: &std::path::Path) -> Result<f64, String> {
+    let wf = TravelBookingSagaWorkflow;
+    let j = Journal::open(db_path).map_err(|e| e.to_string())?;
+    j.set_synchronous_normal().map_err(|e| e.to_string())?;
+    let mut times = Vec::with_capacity(5);
+    for k in 0..5u64 {
+        let run_id = format!("saga-bench-{k}");
+        j.create_run(&wf, &run_id, BudgetLimit::UNLIMITED, 4, 1_000 + k * 1_000)
+            .map_err(|e| e.to_string())?;
+        let clk_fwd = VirtualClock::new(1_100 + k * 1_000);
+        let mut ex_fwd = DemoTravelExecutor {
+            journal: &j,
+            run_id: run_id.clone(),
+            branch_id: "main".into(),
+            fail_car: true,
+            now_ms: 1_200 + k * 1_000,
+        };
+        let mut runner_fwd = Runner::new(&j, &wf, &mut ex_fwd, &clk_fwd);
+        runner_fwd
+            .start_with_event(
+                &run_id,
+                "main",
+                &TravelEvent::StartBooking {
+                    trip_id: format!("trip-{k}"),
+                    flight_ref: format!("FL-{k}"),
+                    hotel_ref: format!("HT-{k}"),
+                    car_ref: format!("CR-{k}"),
+                },
+                BudgetUsage::ZERO,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let t0 = Instant::now();
+        let rb_branch = "main-rollback";
+        j.fork_for_rollback(
+            &wf,
+            &run_id,
+            "main",
+            rb_branch,
+            false,
+            1_500 + k * 1_000,
+            |insp| {
+                let plan = build_travel_rollback_plan(insp, 3)?;
+                Ok(TravelEvent::BeginRollback { plan })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let clk_rb = VirtualClock::new(1_700 + k * 1_000);
+        let mut ex_rb = DemoTravelExecutor {
+            journal: &j,
+            run_id: run_id.clone(),
+            branch_id: rb_branch.into(),
+            fail_car: true,
+            now_ms: 1_800 + k * 1_000,
+        };
+        let mut runner_rb = Runner::new(&j, &wf, &mut ex_rb, &clk_rb);
+        let summary = runner_rb
+            .drive_branch(&run_id, rb_branch)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(summary.final_state.phase, TravelPhase::Compensated);
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    Ok(round3(percentile(&times, 0.50)))
 }

@@ -151,7 +151,7 @@ def render_architecture(theme_name: str, ofl_metadata: str, font_css: str, data:
             max_width=640,
         ),
         f'<rect x="786" y="34" width="370" height="62" fill="{t["card"]}" stroke="{t["rule"]}" stroke-width="1"/>',
-        txt(802, 57, "KERNEL v0.1.0  |  SCHEMA v1  |  MIT", family=MONO_FONT, weight=600, size=11, fill=t["cyan"], max_width=338),
+        txt(802, 57, "KERNEL v0.2.0  |  SCHEMA v2  |  MIT", family=MONO_FONT, weight=600, size=11, fill=t["cyan"], max_width=338),
         txt(802, 80, f"RUST 1.89+ ({rs_loc})  +  NODE 24 TS (0 DEPS)", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=338),
         f'<line x1="40" y1="108" x2="1160" y2="108" stroke="{t["rule"]}" stroke-width="1"/>',
         txt(
@@ -169,7 +169,7 @@ def render_architecture(theme_name: str, ofl_metadata: str, font_css: str, data:
 
     cards = [
         ("1. Pure Typed Step", "step(S, Ev) -> (S', Vec<Ef>)", "TypedMachine + runtime edges", "Fwd+rev graph cycle check", t["cyan"]),
-        ("2. Tx 1-2 WAL Outbox", "BEGIN IMMEDIATE · SYNC=FULL", "SHA-256 hash chain + snapshot", "FIFO CAS pending->dispatched", t["cyan"]),
+        ("2. Tx 1-2 WAL Outbox", "BEGIN IMMEDIATE · SYNC=FULL", "SHA-256 chain + delta snaps", "FIFO CAS pending->dispatched", t["cyan"]),
         ("3. Idempotent Effect", "SHA-256 idempotency_key", "Pre-dispatch integer budget gate", "Tx 3 commits completed outcome", t["cyan"]),
         ("4. Tx 4 Fold & Halt", "Pure effects_hash preserved", "Atomic applied_seq + budget check", "Cancels pending on halt/term", t["verm"]),
     ]
@@ -191,7 +191,7 @@ def render_architecture(theme_name: str, ofl_metadata: str, font_css: str, data:
         txt(
             44,
             306,
-            "02  ALL 7 PIPE-SYNCHRONIZED SIGKILL (KILL -9) RECOVERY CUTPOINTS",
+            "02  REAL OS SIGKILL RECOVERY (7 RUNNER + 3 COMPACTION CUTPOINTS)",
             family=MONO_FONT,
             weight=600,
             size=11,
@@ -223,7 +223,7 @@ def render_architecture(theme_name: str, ofl_metadata: str, font_css: str, data:
         txt(
             44,
             434,
-            "03  METADATA-ONLY BRANCHING & BIDIRECTIONAL RUST <-> TYPESCRIPT SQLITE PARITY",
+            "03  BRANCHING, SAGA COMPENSATION & RUST <-> TYPESCRIPT v1/v2 PARITY",
             family=MONO_FONT,
             weight=600,
             size=11,
@@ -255,16 +255,16 @@ def render_architecture(theme_name: str, ofl_metadata: str, font_css: str, data:
     # Right: cross-language parity invariants card
     b.extend([
         f'<rect x="728" y="448" width="428" height="122" rx="3" fill="{t["card"]}" stroke="{t["rule"]}" stroke-width="1"/>',
-        txt(744, 474, "Shared Wire & Integrity Contract (v1)", weight=600, size=13, fill=t["ink"], max_width=396),
-        txt(744, 498, "Integer RFC 8785 UTF-16 sort · |n| <= 2^53-1", family=MONO_FONT, size=10.5, fill=t["cyan"], max_width=396),
-        txt(744, 522, "Rust writes .sqlite -> TS verifies/replays/forks", size=12, fill=t["muted"], max_width=396),
-        txt(744, 546, "TS appends steps -> Rust verifies/replays/diffs", size=12, fill=t["muted"], max_width=396),
+        txt(744, 474, "Shared Wire & Integrity Contract (v1 & v2)", weight=600, size=13, fill=t["ink"], max_width=396),
+        txt(744, 498, "RFC 8785 UTF-16 · v1/v2 schema · single-hop deltas", family=MONO_FONT, size=10.5, fill=t["cyan"], max_width=396),
+        txt(744, 522, "Fail-closed schema binding + read-only v1->v2 upcast", size=12, fill=t["muted"], max_width=396),
+        txt(744, 546, "Journaled LIFO sagas · trace-diff/viz · 0-mutation check", size=12, fill=t["muted"], max_width=396),
     ])
 
     # Footer
     b.extend([
         f'<line x1="40" y1="586" x2="1160" y2="586" stroke="{t["rule"]}" stroke-width="1"/>',
-        txt(44, 608, "checkpoint-fsm-rs v0.1.0  ·  MIT License  ·  Zero External Runtime Services", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=640),
+        txt(44, 608, "checkpoint-fsm-rs v0.2.0  ·  MIT License  ·  Zero External Runtime Services", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=640),
         txt(1156, 608, "pb-commits-it", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=140, anchor="end"),
     ])
     return svg_wrap(1200, 640, ofl_metadata, font_css, b)
@@ -291,12 +291,21 @@ def render_benchmark(theme_name: str, ofl_metadata: str, font_css: str, data: di
     norm_cps_s = f'{r["append_normal_commits_per_sec"]:,.1f}/s'
     replay_sps_s = f'{r["pure_replay_steps_per_sec"]:,.0f} steps/s'
     snap_ms_s = f'{r["snapshot_resume_ms"]:.3f} ms'
+    delta_ms_s = f'{r["delta_snapshot_resume_ms"]:.3f} ms'
+    compact_ms_s = f'{r["snapshot_compaction_ms"]:.2f} ms'
+    saved_pct_tok = f'{r["snapshot_bytes_saved_pct"]:.2f}%'
+    saved_pct_big = f'{saved_pct_tok} saved'
+    upcast_ms_s = f'{r["schema_upcast_ms"]:.2f} ms'
+    saga_ms_s = f'{r["saga_rollback_ms"]:.3f} ms'
     fork_ms_s = f'{r["branch_fork_ms"]:.3f} ms'
     diff_ms_s = f'{r["branch_diff_ms"]:.3f} ms'
     h100_rs_s = f'{r["hundred_step_full_ms"]:.2f} ms'
     h100_ts_s = f'{ts["hundred_step_full_ms"]:.2f} ms'
     h100_lg_s = f'{lg["hundred_step_full_ms"]:.2f} ms'
-    h100_x_s = f'{rat["rust_100step_full_speedup_vs_langgraph_x"]:.1f}x'
+    h100_ratio = rat["rust_100step_full_speedup_vs_langgraph_x"]
+    h100_x_s = f'{h100_ratio:.1f}x'
+    c_max = max(lg["hundred_step_full_ms"], ts["hundred_step_full_ms"], r["hundred_step_full_ms"], 1e-6)
+    rust_c_lbl = f"Rust Core ({h100_x_s} faster)" if h100_ratio >= 1.0 else "Rust Core (SQLite WAL)"
     platform = str(data.get("platform") or "Linux x86_64")
     platform_parts = platform.split()
     platform_badge = (
@@ -356,9 +365,9 @@ def render_benchmark(theme_name: str, ofl_metadata: str, font_css: str, data: di
             "C. 100-Step Durable SQLite WAL Run (synchronous=FULL, ms)",
             450,
             [
-                (f"LangGraph {lg_ver} (SQLite WAL)", lg["hundred_step_full_ms"], lg["hundred_step_full_ms"], h100_lg_s, h100_lg_s, t["neutral_bar"]),
-                ("TS Core (node:sqlite, 0 deps)", ts["hundred_step_full_ms"], lg["hundred_step_full_ms"], h100_ts_s, h100_ts_s, t["verm"]),
-                (f"Rust Core ({h100_x_s} faster)", r["hundred_step_full_ms"], lg["hundred_step_full_ms"], h100_rs_s, h100_rs_s, t["cyan"]),
+                (f"LangGraph {lg_ver} (SQLite WAL)", lg["hundred_step_full_ms"], c_max, h100_lg_s, h100_lg_s, t["neutral_bar"]),
+                ("TS Core (node:sqlite, 0 deps)", ts["hundred_step_full_ms"], c_max, h100_ts_s, h100_ts_s, t["verm"]),
+                (rust_c_lbl, r["hundred_step_full_ms"], c_max, h100_rs_s, h100_rs_s, t["cyan"]),
             ],
         ),
     ]
@@ -398,25 +407,25 @@ def render_benchmark(theme_name: str, ofl_metadata: str, font_css: str, data: di
             replay_sps_s,
         ),
         (
-            f"Snapshot Resume (seq {r['steps'] - 1:,})",
+            "Snapshot & Delta Resume",
             snap_ms_s,
-            f"{r['snapshot_steps_replayed']} tail steps (interval={r['checkpoint_interval']}, n=15)",
+            f"delta {delta_ms_s} · fork {fork_ms_s}",
             t["verm"],
             snap_ms_s,
         ),
         (
-            "Metadata Branch Fork (n=10)",
-            fork_ms_s,
-            f"Fork at seq {r['steps'] // 2:,} of {r['steps']:,}",
+            "Delta Compaction (v2)",
+            saved_pct_big,
+            f"{compact_ms_s} (625 full -> 2 + deltas)",
             t["cyan"],
-            fork_ms_s,
+            saved_pct_tok,
         ),
         (
-            "LCA Branch Diff (n=5)",
-            diff_ms_s,
-            "2x100-step branches (200 audited)",
+            "Upcast & Saga Rollback",
+            upcast_ms_s,
+            f"1k v1->v2 · saga LIFO {saga_ms_s}",
             t["cyan"],
-            diff_ms_s,
+            upcast_ms_s,
         ),
     ]
     for idx, (label, big, sub, acc, rm) in enumerate(tiles):
@@ -432,21 +441,21 @@ def render_benchmark(theme_name: str, ofl_metadata: str, font_css: str, data: di
             txt(tx + 16, ty + 78, sub, size=11, fill=t["muted"], max_width=224),
         ])
 
-    # Bottom right summary card: Kill-9 & RSS
+    # Bottom right summary card: Kill-9, Diff & RSS
     rss_rs_mib = f'{(r["peak_rss_kib"] or 0) / 1024:.1f} MiB'
     rss_lg_mib = f'{lg["peak_rss_kib"] / 1024:.1f} MiB'
     b.extend([
         f'<rect x="634" y="472" width="522" height="98" rx="3" fill="{t["card"]}" stroke="{t["rule"]}" stroke-width="1"/>',
         f'<rect x="634" y="472" width="522" height="4" fill="{t["verm"]}"/>',
-        txt(650, 500, "SIGKILL Recovery, Cold Import & Memory Footprint", weight=600, size=13, fill=t["ink"], max_width=490),
-        txt(650, 526, f"Kill-9: 7/7 PASS (0 dups) · TS Import: {ts_imp_s} vs {lg_imp_s} ({imp_ratio})", family=MONO_FONT, weight=600, size=10.5, fill=t["cyan"], max_width=490, readme_metric=ts_imp_s),
-        txt(650, 552, f"Peak RSS: {rss_rs_mib} Rust vs {rss_lg_mib} LangGraph ({rat['rust_rss_vs_langgraph_x']:.1f}x lower)  ·  GPU: not measured", size=11.5, fill=t["muted"], max_width=490, readme_metric=rss_rs_mib),
+        txt(650, 500, "SIGKILL Recovery, LCA Diff, Cold Import & Memory", weight=600, size=13, fill=t["ink"], max_width=490),
+        txt(650, 526, f"Kill-9: 10/10 (7+3) · Diff: {diff_ms_s} · TS: {ts_imp_s} ({imp_ratio})", family=MONO_FONT, weight=600, size=10.5, fill=t["cyan"], max_width=490, readme_metric=ts_imp_s),
+        txt(650, 552, f"Peak RSS: {rss_rs_mib} Rust vs {rss_lg_mib} LangGraph ({rat['rust_rss_vs_langgraph_x']:.1f}x lower) · GPU: not measured", size=11.5, fill=t["muted"], max_width=490, readme_metric=rss_rs_mib),
     ])
 
     # Footer
     b.extend([
         f'<line x1="40" y1="586" x2="1160" y2="586" stroke="{t["rule"]}" stroke-width="1"/>',
-        txt(44, 608, "checkpoint-fsm-rs v0.1.0  ·  Reproduce: ./scripts/benchmark_comparison.sh  ·  GPU: not measured", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=760),
+        txt(44, 608, "checkpoint-fsm-rs v0.2.0  ·  Reproduce: ./scripts/benchmark_comparison.sh  ·  GPU: not measured", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=760),
         txt(1156, 608, "pb-commits-it", family=MONO_FONT, size=10.5, fill=t["muted"], max_width=140, anchor="end"),
     ])
     return svg_wrap(1200, 640, ofl_metadata, font_css, b)

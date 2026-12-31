@@ -8,7 +8,9 @@ installs) and works on both git checkouts and .git-less archive exports.
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
+import math
 import os
 import re
 import struct
@@ -41,6 +43,21 @@ SKIP_DIRS = {
     "__pycache__",
     ".pytest_cache",
 }
+STRICT_TOP_LEVEL_ALLOWLIST = {
+    ".gitignore",
+    ".gitleaks.toml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "assets",
+    "crates",
+    "packages",
+    "scripts",
+    "vectors",
+}
+STRICT_RUNTIME_IGNORED = {".git", "target", ".toolchain"}
 BINARY_EXTS = {
     ".woff2",
     ".ttf",
@@ -180,6 +197,8 @@ def walk_repo_text_files() -> list[Path]:
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         base = Path(dirpath)
         for fname in sorted(filenames):
+            if fname == ".git":
+                continue
             p = base / fname
             if p.resolve() == self_path:
                 continue
@@ -195,15 +214,25 @@ class PlateHygieneTest(unittest.TestCase):
         self.assertTrue(bench_json.is_file(), "assets/benchmark-data.json must be committed")
         data = json.loads(bench_json.read_text("utf-8"))
         self.assertEqual(data.get("platform"), "Linux x86_64")
-        self.assertEqual(data.get("crate_version"), "0.1.0")
+        self.assertEqual(data.get("crate_version"), "0.2.0")
         self.assertNotIn("host_load_1m", data)
         self.assertNotIn("git_sha", data)
         rust_data = data.get("rust", {})
         self.assertEqual(rust_data.get("platform"), "Linux x86_64")
         self.assertNotIn("host_load_1m", rust_data)
+        for key in (
+            "delta_snapshot_resume_ms",
+            "snapshot_compaction_ms",
+            "snapshot_bytes_saved_pct",
+            "schema_upcast_ms",
+            "saga_rollback_ms",
+        ):
+            val = rust_data.get(key)
+            self.assertIsInstance(val, (int, float), f"missing v0.2 metric {key}")
+            self.assertTrue(math.isfinite(val) and val >= 0.0, f"invalid v0.2 metric {key}={val!r}")
 
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "generate_plates.py"), "--check"],
+            [sys.executable, "-I", "-B", str(REPO_ROOT / "scripts" / "generate_plates.py"), "--check"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -232,10 +261,19 @@ class PlateHygieneTest(unittest.TestCase):
 
         readme = (REPO_ROOT / "README.md").read_text("utf-8")
         self.assertIn("`Linux x86_64`", readme)
-        self.assertIn("`v0.1.0`", readme)
+        self.assertIn("`v0.2.0`", readme)
         self.assertIn("THIRD_PARTY_NOTICES.md", readme)
         self.assertIn("Checkpoint Mono", readme)
         self.assertIsNone(SHA40_RE.search(readme), "README.md must not embed 40-hex commit SHAs")
+
+        if os.environ.get("CHECKPOINT_FSM_STRICT_TREE") == "1":
+            self.assertFalse((REPO_ROOT / "docs").exists(), "docs directory must not exist in strict tree")
+            unexpected = sorted(
+                p.name
+                for p in REPO_ROOT.iterdir()
+                if p.name not in STRICT_TOP_LEVEL_ALLOWLIST and p.name not in STRICT_RUNTIME_IGNORED
+            )
+            self.assertEqual(unexpected, [], f"unexpected top-level paths in strict tree: {unexpected}")
 
         for svg_path in SVG_PLATES:
             stripped = WOFF2_URI_RE.sub("data:font/woff2;base64,STRIPPED", svg_path.read_text("utf-8"))
@@ -336,6 +374,55 @@ class PlateHygieneTest(unittest.TestCase):
                         f"{svg_path.name} monospace WOFF2 missing SIL OFL description in nameID=13",
                     )
             self.assertEqual(mono_checked, 2, f"{svg_path.name} must embed 2 Checkpoint Mono weights")
+
+    def test_woff2_stdlib_golden_glyph_widths_and_fail_closed(self) -> None:
+        mod_path = REPO_ROOT / "scripts" / "check_svg_headroom.py"
+        spec = importlib.util.spec_from_file_location("check_svg_headroom", mod_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["check_svg_headroom"] = mod
+        spec.loader.exec_module(mod)
+
+        golden = [
+            ("instrument-serif-latin-400-normal.woff2", "checkpoint-fsm-rs", 34.0, 0.0, 222.496),
+            ("checkpoint-mono-latin-600-normal.woff2", "KERNEL v0.2.0  |  SCHEMA v2  |  MIT", 11.0, 0.0, 231.0),
+            ("checkpoint-mono-latin-600-normal.woff2", "01  ALGEBRAIC REDUCER", 11.0, 0.6, 150.6),
+            ("checkpoint-mono-latin-400-normal.woff2", "checkpoint-fsm-rs v0.2.0", 10.5, 0.0, 151.2),
+            (
+                "inter-tight-latin-400-normal.woff2",
+                "Zero-Bloat Typed Finite-State & Event-Sourced Workflow Kernel",
+                14.0,
+                0.0,
+                386.818359375,
+            ),
+            (
+                "inter-tight-latin-600-normal.woff2",
+                "Measured Footprint & CPU Performance",
+                13.0,
+                0.0,
+                233.96826171875,
+            ),
+        ]
+        loaded_fonts: dict[str, object] = {}
+        for fname, sample, size, ls, expected_px in golden:
+            if fname not in loaded_fonts:
+                loaded_fonts[fname] = mod.parse_woff2_metrics((FONTS_DIR / fname).read_bytes())
+            measured = mod.measure_text_px(loaded_fonts[fname], sample, size, ls)
+            self.assertAlmostEqual(
+                measured,
+                expected_px,
+                places=4,
+                msg=f"golden width mismatch for {fname} {sample!r}",
+            )
+
+        # Fail-closed bounds checks on truncated/corrupt WOFF2 and missing glyphs.
+        valid_raw = (FONTS_DIR / "checkpoint-mono-latin-400-normal.woff2").read_bytes()
+        for bad in (b"", b"NOPE" + b"\x00" * 60, valid_raw[:64], valid_raw[:120]):
+            with self.assertRaises(mod.HeadroomError):
+                mod.parse_woff2_metrics(bad)
+        with self.assertRaises(mod.HeadroomError):
+            mod.measure_text_px(loaded_fonts["checkpoint-mono-latin-400-normal.woff2"], "\u2603", 12.0)
 
 
 if __name__ == "__main__":

@@ -9,14 +9,48 @@ if [ -d "${HOME:-}/.local/bin" ]; then
 fi
 
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  export CARGO_TARGET_DIR="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${CARGO_TARGET_DIR}")"
+  CARGO_TARGET_DIR="$(python3 -I -B -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${CARGO_TARGET_DIR}")"
+  export CARGO_TARGET_DIR
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 
-OUT_PATH="${1:-}"
+OFFLINE_BASELINE=""
+OUT_PATH=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --offline-baseline)
+      if [ "$#" -lt 2 ]; then
+        echo "FAIL: --offline-baseline requires a JSON file path" >&2
+        exit 1
+      fi
+      OFFLINE_BASELINE="$2"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--offline-baseline <baseline.json>] [output.json]" >&2
+      exit 0
+      ;;
+    *)
+      if [ -n "${OUT_PATH}" ]; then
+        echo "FAIL: unexpected extra argument: $1" >&2
+        exit 1
+      fi
+      OUT_PATH="$1"
+      shift
+      ;;
+  esac
+done
+
+CARGO_OFFLINE_ARGS=()
+NPM_OFFLINE_ARGS=()
+if [ "${CARGO_NET_OFFLINE:-}" = "true" ] || [ -n "${OFFLINE_BASELINE}" ]; then
+  CARGO_OFFLINE_ARGS+=(--offline)
+  NPM_OFFLINE_ARGS+=(--offline)
+fi
+
 export UV_PYTHON="3.12"
 
 TMP_DIR="$(mktemp -d "${BENCH_DIR:-/tmp}/cfsm-bench-XXXXXX")"
@@ -25,11 +59,11 @@ cleanup() { rm -rf "${TMP_DIR}"; }
 trap cleanup EXIT
 
 echo "==> [bench] Building release Rust CLI and TypeScript SDK" >&2
-cargo +stable build --locked --workspace --release >&2
+cargo +stable build "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --release >&2
 (
   cd "${ROOT}/packages/checkpoint-fsm-ts"
   if [ ! -d node_modules ] || [ ! -x node_modules/.bin/tsc ]; then
-    npm ci --include=dev --no-audit --no-fund >&2
+    npm ci "${NPM_OFFLINE_ARGS[@]}" --include=dev --no-audit --no-fund >&2
   fi
   npm run build >&2
 )
@@ -154,16 +188,29 @@ console.log(JSON.stringify({
 }, null, 2));
 JS
 
-echo "==> [bench] Creating isolated scratch venv with langgraph + langgraph-checkpoint-sqlite" >&2
-VENV_DIR="${TMP_DIR}/lg-venv"
-uv venv --python 3.12 "${VENV_DIR}" >&2
-uv pip install --python "${VENV_DIR}/bin/python" "langgraph==1.3.6" "langgraph-checkpoint-sqlite==3.2.0" >&2
-
 LG_BENCH_JSON="${TMP_DIR}/lg_bench.json"
-"${VENV_DIR}/bin/python" - > "${LG_BENCH_JSON}" <<'PY'
+if [ -n "${OFFLINE_BASELINE}" ]; then
+  echo "==> [bench] Reusing committed LangGraph baseline from ${OFFLINE_BASELINE} (--offline-baseline)" >&2
+  python3 -I -B - "${OFFLINE_BASELINE}" "${LG_BENCH_JSON}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+src = json.loads(Path(sys.argv[1]).read_text("utf-8"))
+lg = src.get("langgraph_baseline")
+if not isinstance(lg, dict):
+    raise SystemExit(f"FAIL: {sys.argv[1]} missing langgraph_baseline object")
+Path(sys.argv[2]).write_text(json.dumps(lg, indent=2), "utf-8")
+PY
+else
+  echo "==> [bench] Creating isolated scratch venv with langgraph + langgraph-checkpoint-sqlite" >&2
+  VENV_DIR="${TMP_DIR}/lg-venv"
+  uv venv --python 3.12 "${VENV_DIR}" >&2
+  uv pip install --python "${VENV_DIR}/bin/python" "langgraph==1.3.6" "langgraph-checkpoint-sqlite==3.2.0" >&2
+
+  "${VENV_DIR}/bin/python" -I -B - > "${LG_BENCH_JSON}" <<'PY'
 import importlib.metadata as md
 import json
-import os
 import statistics
 import subprocess
 import sys
@@ -198,7 +245,7 @@ for name in ("langgraph", "langgraph-checkpoint-sqlite", "langgraph-checkpoint",
         pass
 
 probe_code = r'''
-import json, os, sqlite3, tempfile, time
+import json, sqlite3, tempfile, time
 from pathlib import Path
 from typing import TypedDict
 
@@ -230,7 +277,8 @@ def run_100(sync_mode: str) -> float:
         g.add_conditional_edges("tick", route)
         app = g.compile(checkpointer=saver)
         res = app.invoke({"n": 0}, config={"configurable": {"thread_id": "t1"}, "recursion_limit": 200})
-        assert res["n"] == 100
+        if res["n"] != 100:
+            raise RuntimeError(f"unexpected langgraph final state n={res['n']}")
         conn.close()
         return (time.perf_counter() - t_start) * 1000.0
 
@@ -249,7 +297,7 @@ print(json.dumps({"import_ms": import_ms, "full_ms": full_ms, "normal_ms": norma
 
 runs = []
 for _ in range(3):
-    out = subprocess.check_output([sys.executable, "-c", probe_code], text=True)
+    out = subprocess.check_output([sys.executable, "-I", "-B", "-c", probe_code], text=True)
     runs.append(json.loads(out.strip()))
 
 print(json.dumps({
@@ -264,8 +312,9 @@ print(json.dumps({
     "peak_rss_kib": max(r["rss_kib"] or 0 for r in runs),
 }, indent=2))
 PY
+fi
 
-COMBINED="$(python3 - "${ROOT}" "${RUST_BENCH_JSON}" "${TS_BENCH_JSON}" "${LG_BENCH_JSON}" <<'PY'
+COMBINED="$(python3 -I -B - "${ROOT}" "${RUST_BENCH_JSON}" "${TS_BENCH_JSON}" "${LG_BENCH_JSON}" <<'PY'
 import json
 import platform
 import sys
@@ -273,9 +322,9 @@ import tomllib
 from pathlib import Path
 
 root = Path(sys.argv[1])
-rust_bench = json.loads(Path(sys.argv[2]).read_text())
-ts_bench = json.loads(Path(sys.argv[3]).read_text())
-lg_bench = json.loads(Path(sys.argv[4]).read_text())
+rust_bench = json.loads(Path(sys.argv[2]).read_text("utf-8"))
+ts_bench = json.loads(Path(sys.argv[3]).read_text("utf-8"))
+lg_bench = json.loads(Path(sys.argv[4]).read_text("utf-8"))
 
 def loc_stats(glob_paths):
     phys = sloc = 0

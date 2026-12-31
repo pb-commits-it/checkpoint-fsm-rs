@@ -1,6 +1,6 @@
 {
   "name": "@checkpoint-fsm/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-runtime-dependency TypeScript typed finite-state and event-sourced workflow kernel with SQLite journal parity to checkpoint-fsm-rs",
   "license": "MIT",
   "type": "module",

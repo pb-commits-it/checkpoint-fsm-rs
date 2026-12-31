@@ -301,8 +301,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <text x="44.0" y="64.0" font-family="Instrument Serif" font-weight="400" font-size="34.0px" fill="#E9E6DD" text-anchor="start" data-max-width="340.0">checkpoint-fsm-rs</text>
 <text x="44.0" y="88.0" font-family="Inter Tight" font-weight="400" font-size="14.0px" fill="#A3B3D0" text-anchor="start" data-max-width="640.0">Zero-Bloat Typed Finite-State &amp; Event-Sourced Workflow Kernel</text>
 <rect x="786" y="34" width="370" height="62" fill="#102348" stroke="#2C477D" stroke-width="1"/>
-<text x="802.0" y="57.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="338.0">KERNEL v0.1.0  |  SCHEMA v1  |  MIT</text>
-<text x="802.0" y="80.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#A3B3D0" text-anchor="start" data-max-width="338.0">RUST 1.89+ (1,980 LOC)  +  NODE 24 TS (0 DEPS)</text>
+<text x="802.0" y="57.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="338.0">KERNEL v0.2.0  |  SCHEMA v2  |  MIT</text>
+<text x="802.0" y="80.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#A3B3D0" text-anchor="start" data-max-width="338.0">RUST 1.89+ (3,785 LOC)  +  NODE 24 TS (0 DEPS)</text>
 <line x1="40" y1="108" x2="1160" y2="108" stroke="#2C477D" stroke-width="1"/>
 <text x="44.0" y="134.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="620.0" letter-spacing="0.60px">01  ALGEBRAIC REDUCER &amp; TWO-PHASE CRASH-SAFE SQLITE OUTBOX</text>
 <rect x="44.0" y="148" width="256" height="126" rx="3" fill="#102348" stroke="#2C477D" stroke-width="1"/>
@@ -317,7 +317,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <rect x="332.0" y="148" width="256" height="4" fill="#6E98FF"/>
 <text x="346.0" y="176.0" font-family="Inter Tight" font-weight="600" font-size="14.0px" fill="#E9E6DD" text-anchor="start" data-max-width="228.0">2. Tx 1-2 WAL Outbox</text>
 <text x="346.0" y="202.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#6E98FF" text-anchor="start" data-max-width="228.0">BEGIN IMMEDIATE · SYNC=FULL</text>
-<text x="346.0" y="228.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="228.0">SHA-256 hash chain + snapshot</text>
+<text x="346.0" y="228.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="228.0">SHA-256 chain + delta snaps</text>
 <text x="346.0" y="252.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="228.0">FIFO CAS pending-&gt;dispatched</text>
 <line x1="592.0" y1="211.0" x2="610.0" y2="211.0" stroke="#6E98FF" stroke-width="1.5"/>
 <polygon points="616.0,211.0 608.0,206.5 608.0,215.5" fill="#6E98FF"/>
@@ -335,7 +335,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <text x="922.0" y="202.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#EE5C40" text-anchor="start" data-max-width="228.0">Pure effects_hash preserved</text>
 <text x="922.0" y="228.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="228.0">Atomic applied_seq + budget check</text>
 <text x="922.0" y="252.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="228.0">Cancels pending on halt/term</text>
-<text x="44.0" y="306.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="660.0" letter-spacing="0.60px">02  ALL 7 PIPE-SYNCHRONIZED SIGKILL (KILL -9) RECOVERY CUTPOINTS</text>
+<text x="44.0" y="306.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="660.0" letter-spacing="0.60px">02  REAL OS SIGKILL RECOVERY (7 RUNNER + 3 COMPACTION CUTPOINTS)</text>
 <rect x="44.0" y="320" width="222.4" height="82" fill="#102348" stroke="#2C477D" stroke-width="1"/>
 <text x="155.2" y="344.0" font-family="Inter Tight" font-weight="600" font-size="12.0px" fill="#E9E6DD" text-anchor="middle" data-max-width="206.4">Cut 1 · Mid Tx 1</text>
 <text x="155.2" y="366.0" font-family="Checkpoint Mono" font-weight="600" font-size="10.5px" fill="#6E98FF" text-anchor="middle" data-max-width="206.4">Uncommitted rollback</text>
@@ -356,7 +356,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <text x="1044.8" y="344.0" font-family="Inter Tight" font-weight="600" font-size="12.0px" fill="#E9E6DD" text-anchor="middle" data-max-width="206.4">Cut 4 &amp; 5 · Post Tx 3/4</text>
 <text x="1044.8" y="366.0" font-family="Checkpoint Mono" font-weight="600" font-size="10.5px" fill="#6E98FF" text-anchor="middle" data-max-width="206.4">Completed / applied_seq</text>
 <text x="1044.8" y="388.0" font-family="Inter Tight" font-weight="400" font-size="11.5px" fill="#A3B3D0" text-anchor="middle" data-max-width="206.4">Folds outcome; 0 re-exec</text>
-<text x="44.0" y="434.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="760.0" letter-spacing="0.60px">03  METADATA-ONLY BRANCHING &amp; BIDIRECTIONAL RUST &lt;-&gt; TYPESCRIPT SQLITE PARITY</text>
+<text x="44.0" y="434.0" font-family="Checkpoint Mono" font-weight="600" font-size="11.0px" fill="#6E98FF" text-anchor="start" data-max-width="760.0" letter-spacing="0.60px">03  BRANCHING, SAGA COMPENSATION &amp; RUST &lt;-&gt; TYPESCRIPT v1/v2 PARITY</text>
 <rect x="44" y="448" width="664" height="122" rx="3" fill="#102348" stroke="#2C477D" stroke-width="1"/>
 <line x1="126" y1="484" x2="538" y2="484" stroke="#6E98FF" stroke-width="2"/>
 <path d="M 240 484 C 280 484, 286 536, 336 536 L 538 536" fill="none" stroke="#EE5C40" stroke-width="2" stroke-dasharray="5 3"/>
@@ -377,11 +377,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 <text x="564.0" y="488.0" font-family="Inter Tight" font-weight="400" font-size="11.5px" fill="#E9E6DD" text-anchor="start" data-max-width="132.0">Rust CLI writes</text>
 <text x="564.0" y="540.0" font-family="Inter Tight" font-weight="400" font-size="11.5px" fill="#E9E6DD" text-anchor="start" data-max-width="132.0">Node 24 forks</text>
 <rect x="728" y="448" width="428" height="122" rx="3" fill="#102348" stroke="#2C477D" stroke-width="1"/>
-<text x="744.0" y="474.0" font-family="Inter Tight" font-weight="600" font-size="13.0px" fill="#E9E6DD" text-anchor="start" data-max-width="396.0">Shared Wire &amp; Integrity Contract (v1)</text>
-<text x="744.0" y="498.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#6E98FF" text-anchor="start" data-max-width="396.0">Integer RFC 8785 UTF-16 sort · |n| &lt;= 2^53-1</text>
-<text x="744.0" y="522.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="396.0">Rust writes .sqlite -&gt; TS verifies/replays/forks</text>
-<text x="744.0" y="546.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="396.0">TS appends steps -&gt; Rust verifies/replays/diffs</text>
+<text x="744.0" y="474.0" font-family="Inter Tight" font-weight="600" font-size="13.0px" fill="#E9E6DD" text-anchor="start" data-max-width="396.0">Shared Wire &amp; Integrity Contract (v1 &amp; v2)</text>
+<text x="744.0" y="498.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#6E98FF" text-anchor="start" data-max-width="396.0">RFC 8785 UTF-16 · v1/v2 schema · single-hop deltas</text>
+<text x="744.0" y="522.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="396.0">Fail-closed schema binding + read-only v1-&gt;v2 upcast</text>
+<text x="744.0" y="546.0" font-family="Inter Tight" font-weight="400" font-size="12.0px" fill="#A3B3D0" text-anchor="start" data-max-width="396.0">Journaled LIFO sagas · trace-diff/viz · 0-mutation check</text>
 <line x1="40" y1="586" x2="1160" y2="586" stroke="#2C477D" stroke-width="1"/>
-<text x="44.0" y="608.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#A3B3D0" text-anchor="start" data-max-width="640.0">checkpoint-fsm-rs v0.1.0  ·  MIT License  ·  Zero External Runtime Services</text>
+<text x="44.0" y="608.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#A3B3D0" text-anchor="start" data-max-width="640.0">checkpoint-fsm-rs v0.2.0  ·  MIT License  ·  Zero External Runtime Services</text>
 <text x="1156.0" y="608.0" font-family="Checkpoint Mono" font-weight="400" font-size="10.5px" fill="#A3B3D0" text-anchor="end" data-max-width="140.0">pb-commits-it</text>
 </svg>

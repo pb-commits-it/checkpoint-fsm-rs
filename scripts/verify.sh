@@ -9,17 +9,24 @@ if [ -d "${HOME:-}/.local/bin" ]; then
 fi
 
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  export CARGO_TARGET_DIR="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${CARGO_TARGET_DIR}")"
+  CARGO_TARGET_DIR="$(python3 -I -B -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "${CARGO_TARGET_DIR}")"
+  export CARGO_TARGET_DIR
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 
 MSRV_TOOLCHAIN="${MSRV_TOOLCHAIN:-1.89.0}"
 STABLE_TOOLCHAIN="${STABLE_TOOLCHAIN:-stable}"
 
-if [ -d "${ROOT}/.github/workflows" ]; then
-  echo "FAIL: .github/workflows must not exist (local CI only)" >&2
+CARGO_OFFLINE_ARGS=()
+if [ "${CARGO_NET_OFFLINE:-}" = "true" ]; then
+  CARGO_OFFLINE_ARGS+=(--offline)
+fi
+
+if [ -e "${ROOT}/.github" ]; then
+  echo "FAIL: .github must not exist (local CI only)" >&2
   exit 1
 fi
 
@@ -27,19 +34,20 @@ echo "==> [verify] rustfmt check (${STABLE_TOOLCHAIN})"
 cargo "+${STABLE_TOOLCHAIN}" fmt --all -- --check
 
 echo "==> [verify] clippy & tests on MSRV (${MSRV_TOOLCHAIN})"
-cargo "+${MSRV_TOOLCHAIN}" clippy --locked --workspace --all-targets -- -D warnings
-cargo "+${MSRV_TOOLCHAIN}" test --locked --workspace --all-targets
-cargo "+${MSRV_TOOLCHAIN}" test --locked --workspace --doc
+cargo "+${MSRV_TOOLCHAIN}" clippy "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --all-targets -- -D warnings
+cargo "+${MSRV_TOOLCHAIN}" test "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --all-targets
+cargo "+${MSRV_TOOLCHAIN}" test "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --doc
 
 echo "==> [verify] clippy, tests & release build on stable (${STABLE_TOOLCHAIN})"
-cargo "+${STABLE_TOOLCHAIN}" clippy --locked --workspace --all-targets -- -D warnings
-cargo "+${STABLE_TOOLCHAIN}" test --locked --workspace --all-targets
-cargo "+${STABLE_TOOLCHAIN}" test --locked --workspace --doc
-cargo "+${STABLE_TOOLCHAIN}" build --locked --workspace --release
+cargo "+${STABLE_TOOLCHAIN}" clippy "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --all-targets -- -D warnings
+cargo "+${STABLE_TOOLCHAIN}" test "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --all-targets
+cargo "+${STABLE_TOOLCHAIN}" test "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --doc
+cargo "+${STABLE_TOOLCHAIN}" build "${CARGO_OFFLINE_ARGS[@]}" --locked --workspace --release
 
-echo "==> [verify] core kernel LOC budget (< 3,800 physical lines)"
-python3 - "${ROOT}" <<'PY'
+echo "==> [verify] core kernel LOC budget (< 3,800 physical lines) & Cargo.lock external crate count"
+python3 -I -B - "${ROOT}" <<'PY'
 import sys
+import tomllib
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -57,11 +65,19 @@ print(f"    crates/checkpoint-fsm/src: {phys} physical lines, {sloc} non-comment
 if phys >= 3800:
     print(f"FAIL: core kernel exceeded 3,800 physical lines ({phys})", file=sys.stderr)
     sys.exit(1)
+
+lock = tomllib.loads((root / "Cargo.lock").read_text("utf-8"))
+ext_crates = [p for p in lock.get("package", []) if "source" in p]
+print(f"    Cargo.lock external crates: {len(ext_crates)}")
+if len(ext_crates) != 79:
+    print(f"FAIL: expected 79 external crates in Cargo.lock, found {len(ext_crates)}", file=sys.stderr)
+    sys.exit(1)
 PY
 
 if [ -f "${ROOT}/packages/checkpoint-fsm-ts/package.json" ]; then
   echo "==> [verify] TypeScript SDK LOC (< 1,500), 0 runtime deps, build, strict typecheck, unit & interop tests"
-  python3 - "${ROOT}" <<'PY'
+  python3 -I -B - "${ROOT}" <<'PY'
+import json
 import sys
 from pathlib import Path
 
@@ -72,6 +88,14 @@ print(f"    packages/checkpoint-fsm-ts/src: {phys} physical lines")
 if phys >= 1500:
     print(f"FAIL: TypeScript SDK exceeded 1,500 physical lines ({phys})", file=sys.stderr)
     sys.exit(1)
+
+pkg = json.loads((root / "packages" / "checkpoint-fsm-ts" / "package.json").read_text("utf-8"))
+for key in ("dependencies", "optionalDependencies", "peerDependencies"):
+    val = pkg.get(key, {})
+    if val:
+        print(f"FAIL: @checkpoint-fsm/core {key} must be empty, found: {val}", file=sys.stderr)
+        sys.exit(1)
+print("    @checkpoint-fsm/core runtime dependencies: 0")
 PY
   (
     cd "${ROOT}/packages/checkpoint-fsm-ts"
@@ -82,43 +106,55 @@ PY
       fi
       npm "${NPM_CI_ARGS[@]}"
     fi
-    node -e '
-      const pkg = require("./package.json");
-      const deps = Object.keys(pkg.dependencies || {});
-      if (deps.length !== 0) {
-        console.error("FAIL: @checkpoint-fsm/core must have 0 runtime dependencies, found:", deps);
-        process.exit(1);
-      }
-      console.log("    @checkpoint-fsm/core runtime dependencies: 0");
-    '
     npm run build
     npm run typecheck:test
-    npm test
+    CHECKPOINT_FSM_BIN="${TARGET_DIR}/release/checkpoint-fsm" npm test
   )
 fi
 
 echo "==> [verify] SVG plate deterministic generator check & release hygiene tests"
-python3 "${ROOT}/scripts/generate_plates.py" --check
-python3 -m unittest "${ROOT}/scripts/test_plate_hygiene.py"
+python3 -I -B "${ROOT}/scripts/generate_plates.py" --check
+python3 -I -B "${ROOT}/scripts/test_plate_hygiene.py"
 
 if [ -f "${ROOT}/scripts/check_svg_headroom.py" ] && [ -d "${ROOT}/assets" ]; then
-  echo "==> [verify] SVG embedded WOFF2 headroom & README parity check"
-  if python3 -c 'import fontTools, brotli' >/dev/null 2>&1; then
-    python3 "${ROOT}/scripts/check_svg_headroom.py"
-  elif command -v uv >/dev/null 2>&1; then
-    export UV_PYTHON="3.12"
-    if [ "${CARGO_NET_OFFLINE:-}" = "true" ] || [ "${UV_OFFLINE:-}" = "1" ]; then
-      if ! uv run --offline --python 3.12 --with fonttools --with brotli python3 -c 'import fontTools, brotli' >/dev/null 2>&1 \
-        && [ -z "${UV_CACHE_DIR:-}" ] && [ -n "${HOME:-}" ] && [ -d "${HOME}/.cache/uv" ]; then
-        export UV_CACHE_DIR="${HOME}/.cache/uv"
-      fi
-      uv run --offline --python 3.12 --with fonttools --with brotli python3 "${ROOT}/scripts/check_svg_headroom.py"
-    else
-      uv run --python 3.12 --with 'fonttools[woff]==4.56.0' python3 "${ROOT}/scripts/check_svg_headroom.py"
-    fi
-  else
-    python3 "${ROOT}/scripts/check_svg_headroom.py"
-  fi
+  echo "==> [verify] SVG embedded WOFF2 headroom & README parity check (100% offline stdlib, -O)"
+  python3 -I -B -O "${ROOT}/scripts/check_svg_headroom.py"
 fi
+
+echo "==> [verify] fast v0.2 benchmark smoke check"
+BENCH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cfsm-verify-bench-XXXXXX")"
+trap 'rm -rf "${BENCH_TMP}"' EXIT
+BENCH_JSON="${BENCH_TMP}/smoke.json"
+"${TARGET_DIR}/release/checkpoint-fsm" bench --steps 500 --append-iters 20 --checkpoint-interval 16 --dir "${BENCH_TMP}" --format json > "${BENCH_JSON}"
+python3 -I -B - "${BENCH_JSON}" <<'PY'
+import json
+import math
+import sys
+from pathlib import Path
+
+doc = json.loads(Path(sys.argv[1]).read_text("utf-8"))
+for key in (
+    "append_full_commits_per_sec",
+    "append_normal_commits_per_sec",
+    "pure_replay_steps_per_sec",
+    "snapshot_resume_ms",
+    "delta_snapshot_resume_ms",
+    "snapshot_compaction_ms",
+    "snapshot_bytes_saved_pct",
+    "schema_upcast_ms",
+    "saga_rollback_ms",
+    "branch_fork_ms",
+    "branch_diff_ms",
+):
+    val = doc.get(key)
+    if not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+        print(f"FAIL: invalid bench metric {key}={val!r}", file=sys.stderr)
+        sys.exit(1)
+print(
+    f"    bench smoke OK (delta_resume={doc['delta_snapshot_resume_ms']}ms, "
+    f"compact={doc['snapshot_compaction_ms']}ms, saved={doc['snapshot_bytes_saved_pct']}%, "
+    f"upcast={doc['schema_upcast_ms']}ms, saga_rb={doc['saga_rollback_ms']}ms)"
+)
+PY
 
 echo "==> verify.sh: ALL CHECKS PASSED"

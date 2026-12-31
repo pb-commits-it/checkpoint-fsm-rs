@@ -17,7 +17,10 @@ use workflows::{
 };
 
 fn usage() -> &'static str {
-    "checkpoint-fsm 0.1.0 — zero-bloat typed event-sourced workflow kernel CLI\n\n\
+    concat!(
+        "checkpoint-fsm ",
+        env!("CARGO_PKG_VERSION"),
+        " — zero-bloat typed event-sourced workflow kernel CLI\n\n\
 USAGE:\n  \
   checkpoint-fsm demo --db <path> [--workflow agent-fix|payment-saga|travel-saga] [--format text|json]\n  \
   checkpoint-fsm inspect --db <path> --run <id> [--branch main] [--at <seq>] [--format text|json]\n  \
@@ -33,6 +36,7 @@ USAGE:\n  \
   checkpoint-fsm compensate --db <path> --run <id> [--branch main] [--rollback-branch <name>] [--max-attempts 3] [--include-ancestry] [--dry-run] [--format text|json]\n  \
   checkpoint-fsm kill9-drill [--dir <path>] [--format text|json]\n  \
   checkpoint-fsm bench [--steps 10000] [--append-iters 300] [--checkpoint-interval 16] [--dir <path>] [--format text|json]\n"
+    )
 }
 
 fn flag_val(args: &[String], name: &str) -> Option<String> {
@@ -1074,7 +1078,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         );
     } else {
         println!(
-            "checkpoint-fsm bench (steps={}, platform={}, GPU={})\n  WAL append (FULL):   {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  WAL append (NORMAL): {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  100-step run:        {:.2} ms (FULL) | {:.2} ms (NORMAL)\n  Full audit replay:   {:.2} ms ({:.0} steps/s)\n  Snapshot resume:     {:.3} ms ({} tail steps)\n  O(1) branch fork:    {:.3} ms | LCA branch diff: {:.3} ms\n  Binary size:         {} bytes | Peak RSS: {:?} KiB",
+            "checkpoint-fsm bench (steps={}, platform={}, GPU={})\n  WAL append (FULL):   {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  WAL append (NORMAL): {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  100-step run:        {:.2} ms (FULL) | {:.2} ms (NORMAL)\n  Full audit replay:   {:.2} ms ({:.0} steps/s)\n  Snapshot resume:     {:.3} ms ({} tail steps)\n  Delta snap resume:   {:.3} ms | Compaction: {:.2} ms ({:.1}% bytes saved)\n  Schema upcast (v1->v2): {:.2} ms | Saga LIFO rollback: {:.3} ms\n  O(1) branch fork:    {:.3} ms | LCA branch diff: {:.3} ms\n  Binary size:         {} bytes | Peak RSS: {:?} KiB",
             report.steps,
             report.platform,
             report.gpu_measured,
@@ -1090,6 +1094,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             report.pure_replay_steps_per_sec,
             report.snapshot_resume_ms,
             report.snapshot_steps_replayed,
+            report.delta_snapshot_resume_ms,
+            report.snapshot_compaction_ms,
+            report.snapshot_bytes_saved_pct,
+            report.schema_upcast_ms,
+            report.saga_rollback_ms,
             report.branch_fork_ms,
             report.branch_diff_ms,
             report.binary_size_bytes,
