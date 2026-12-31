@@ -3,7 +3,7 @@ title = "checkpoint-fsm-rs gitleaks configuration"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Ignore bundled font assets, SVGs, and local build caches"
 paths = [
   '''assets/fonts/.*\.woff2$''',
@@ -11,4 +11,16 @@ paths = [
   '''(^|/)target/''',
   '''(^|/)\.toolchain/''',
   '''(^|/)node_modules/''',
+]
+
+[[allowlists]]
+description = "Allow deterministic SHA-256 saga compensation test vector digests in vectors/canonical_hash_vectors.json"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''(^|/)vectors/canonical_hash_vectors\.json$''',
+]
+regexes = [
+  '''^59942e13af1d4f869e8948380b77c131a6441f086b77aa4791734e473ff61dc7$''',
+  '''^da6d41a74eb8b41acda5174d49764f9f90945eab47be32fd72c35ec886bd6131$''',
 ]
