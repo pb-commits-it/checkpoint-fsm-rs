@@ -11,6 +11,9 @@ const DOM_EFFECTS = "checkpoint-fsm:v1:effects";
 const DOM_ENTRY = "checkpoint-fsm:v1:entry";
 const DOM_EFF_KEY = "checkpoint-fsm:v1:effect";
 const DOM_RUN = "checkpoint-fsm:v1:run";
+const DOM_RUN_V2 = "checkpoint-fsm:v2:run";
+const DOM_MIGRATION_V2 = "checkpoint-fsm:v2:migration";
+const DOM_UPCAST_V2 = "checkpoint-fsm:v2:upcast";
 
 export function validateSafeInt(v: number, label = "integer"): number {
   if (typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v)) {
@@ -111,10 +114,36 @@ export interface EntryHashInput {
 }
 
 export function hashRunHeader(runId: string, wf: string, limit: BudgetLimitSpec, interval: number): string {
+  return hashRunHeaderVersioned(runId, wf, limit, interval, 1);
+}
+
+export function hashRunHeaderVersioned(
+  runId: string, wf: string, limit: BudgetLimitSpec, interval: number, stateSchemaVersion = 1,
+): string {
   if (interval < 1) throw new Error("checkpoint_interval must be >= 1");
   validateSafeInt(interval, "checkpoint_interval");
-  return sha256DomainHex(DOM_RUN, canonicalJson({ run_id: runId, workflow_name: wf, budget_limit: limit, checkpoint_interval: interval }));
+  if (!Number.isInteger(stateSchemaVersion) || stateSchemaVersion < 1 || stateSchemaVersion > 0xffffffff) {
+    throw new Error(`invalid state_schema_version: ${stateSchemaVersion}`);
+  }
+  if (stateSchemaVersion === 1) {
+    return sha256DomainHex(DOM_RUN, canonicalJson({ run_id: runId, workflow_name: wf, budget_limit: limit, checkpoint_interval: interval }));
+  }
+  return sha256DomainHex(
+    DOM_RUN_V2,
+    canonicalJson({ run_id: runId, workflow_name: wf, budget_limit: limit, checkpoint_interval: interval, state_schema_version: stateSchemaVersion }),
+  );
 }
+
+const cmpUtf16 = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+export function hashMigrationDigest(tips: readonly (readonly [string, string, number, string])[]): string {
+  const rows = tips.map(([r, b, s, h]): [string, string, number, string] => [r, b, validateSafeInt(s, "tip_seq"), h]);
+  rows.sort((a, b) => cmpUtf16(a[0], b[0]) || cmpUtf16(a[1], b[1]) || a[2] - b[2] || cmpUtf16(a[3], b[3]));
+  return sha256DomainHex(DOM_MIGRATION_V2, canonicalJson(rows));
+}
+
+export const hashUpcastState = (state: unknown): string => sha256DomainHex(DOM_UPCAST_V2, canonicalJson(state));
+export const hashUpcastStateRawJson = (raw: string): string => sha256DomainHex(DOM_UPCAST_V2, canonicalizeRawJson(raw));
 
 export function hashEntry(i: EntryHashInput): string {
   validateSafeInt(i.seq, "seq");

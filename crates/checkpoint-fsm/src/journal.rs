@@ -2,6 +2,7 @@ use crate::budget::{BudgetLimit, BudgetSpent, BudgetUsage, BudgetViolation};
 use crate::canonical::*;
 use crate::error::KernelError;
 use crate::fsm::{PhaseEnum, Workflow, execute_pure_step, validate_graph};
+use crate::migration::{MigrationReport, SchemaMigrationRecord};
 use crate::replay::fold_entries;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde::de::DeserializeOwned;
@@ -9,24 +10,33 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const MIN_SUPPORTED_SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 pub const MAX_ANCESTRY_DEPTH: usize = 256;
 pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 16;
 
-const SCHEMA_SQL: &str = "
+const SCHEMA_V2_CORE_SQL: &str = "
 CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, initial_state_json TEXT NOT NULL, budget_limit_json TEXT NOT NULL, checkpoint_interval INTEGER NOT NULL, created_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, initial_state_json TEXT NOT NULL, budget_limit_json TEXT NOT NULL, checkpoint_interval INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, state_schema_version INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS branches (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, parent_branch_id TEXT, fork_seq INTEGER NOT NULL, fork_hash TEXT NOT NULL, status TEXT NOT NULL, halt_reason TEXT, created_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, branch_id), FOREIGN KEY (run_id) REFERENCES runs(run_id));
 CREATE TABLE IF NOT EXISTS journal_entries (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL, phase TEXT NOT NULL, event_json TEXT NOT NULL, state_hash TEXT NOT NULL, effects_json TEXT NOT NULL, effects_hash TEXT NOT NULL, budget_spent_json TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, branch_id, seq), FOREIGN KEY (run_id, branch_id) REFERENCES branches(run_id, branch_id));
 CREATE TABLE IF NOT EXISTS snapshots (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, state_json TEXT NOT NULL, state_hash TEXT NOT NULL, PRIMARY KEY (run_id, branch_id, seq), FOREIGN KEY (run_id, branch_id, seq) REFERENCES journal_entries(run_id, branch_id, seq));
 CREATE TABLE IF NOT EXISTS effect_ledger (idempotency_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, effect_index INTEGER NOT NULL, effect_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, outcome_event_json TEXT, usage_json TEXT, error_text TEXT, applied_seq INTEGER, cancelled_at_seq INTEGER, updated_at_ms INTEGER NOT NULL, UNIQUE (run_id, branch_id, seq, effect_index), FOREIGN KEY (run_id, branch_id) REFERENCES branches(run_id, branch_id));
 CREATE INDEX IF NOT EXISTS idx_effect_ledger_branch_queue ON effect_ledger(run_id, branch_id, applied_seq, seq, effect_index);";
 
+const SCHEMA_V2_ADDITIVE_TABLES_SQL: &str = "
+CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, from_version TEXT NOT NULL, to_version TEXT NOT NULL, pre_digest TEXT NOT NULL, post_digest TEXT NOT NULL, branches_verified INTEGER NOT NULL, migrated_at_ms INTEGER NOT NULL);";
+
+const V2_ADDITIVE_TABLE_NAMES: &[&str] = &["schema_migrations"];
+
 const Q_INS_EFF: &str = "INSERT INTO effect_ledger(idempotency_key,run_id,branch_id,seq,effect_index,effect_json,status,attempts,cancelled_at_seq,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9)";
+const Q_RUN_V1: &str = "SELECT run_id,workflow_name,initial_state_json,budget_limit_json,checkpoint_interval,created_at_ms,1 AS state_schema_version FROM runs";
+const Q_RUN_V2: &str = "SELECT run_id,workflow_name,initial_state_json,budget_limit_json,checkpoint_interval,created_at_ms,state_schema_version FROM runs";
 
 pub(crate) type BRef<'a> = (&'a Connection, &'a str, &'a str);
 pub(crate) type Segment = (BranchRecord, u64, Option<u64>);
 pub(crate) type Tail<S> = (u64, S, Vec<JournalEntry>);
+pub(crate) type RawTail = (u64, String, Vec<JournalEntry>);
 type KRes<T> = Result<T, KernelError>;
 
 macro_rules! status_enum {
@@ -57,16 +67,18 @@ pub struct RunRecord {
     pub budget_limit: BudgetLimit,
     pub checkpoint_interval: u64,
     pub created_at_ms: u64,
+    pub state_schema_version: u32,
 }
 impl RunRecord {
     pub(crate) fn header_hash(&self) -> KRes<String> {
-        let (r, w, l, ci) = (
+        hash_run_header_versioned(
             &self.run_id,
             &self.workflow_name,
             &self.budget_limit,
             self.checkpoint_interval,
-        );
-        hash_run_header(r, w, l, ci).map_err(tamper)
+            self.state_schema_version,
+        )
+        .map_err(tamper)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +139,20 @@ fn parse_json<T: DeserializeOwned>(s: &str) -> KRes<T> {
     serde_json::from_str(s).map_err(tamper)
 }
 
+pub(crate) fn check_workflow_match<W: Workflow>(run: &RunRecord, wf: &W) -> KRes<()> {
+    if run.workflow_name != wf.name() {
+        return Err(KernelError::InvalidInput("workflow mismatch".into()));
+    }
+    if run.state_schema_version != W::STATE_SCHEMA_VERSION {
+        return Err(KernelError::InvalidInput(format!(
+            "state_schema_version mismatch: workflow expects {}, run is {}",
+            W::STATE_SCHEMA_VERSION,
+            run.state_schema_version
+        )));
+    }
+    Ok(())
+}
+
 struct TxGuard<'a>(&'a Connection, bool);
 impl Drop for TxGuard<'_> {
     fn drop(&mut self) {
@@ -134,6 +160,165 @@ impl Drop for TxGuard<'_> {
             let _ = self.0.execute_batch("ROLLBACK;");
         }
     }
+}
+
+fn with_immediate_tx_conn<T>(conn: &Connection, f: impl FnOnce(&Connection) -> KRes<T>) -> KRes<T> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let mut guard = TxGuard(conn, false);
+    let v = f(conn)?;
+    conn.execute_batch("COMMIT;")?;
+    guard.1 = true;
+    Ok(v)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> KRes<bool> {
+    let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)";
+    let exists: i64 = conn.query_row(q, [name], |r| r.get(0))?;
+    Ok(exists != 0)
+}
+
+fn detect_schema_version(conn: &Connection) -> KRes<Option<String>> {
+    if !table_exists(conn, "schema_meta")? {
+        return Ok(None);
+    }
+    let q = "SELECT value FROM schema_meta WHERE key='schema_version'";
+    Ok(conn.query_row(q, [], |r| r.get(0)).optional()?)
+}
+
+pub(crate) fn read_schema_version(conn: &Connection) -> KRes<u32> {
+    match detect_schema_version(conn)?.as_deref() {
+        Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some(other) => Err(KernelError::InvalidInput(format!(
+            "unsupported schema_version '{other}'"
+        ))),
+        None => Err(tamper("missing schema_version in schema_meta")),
+    }
+}
+
+pub(crate) fn require_schema_v2(conn: &Connection) -> KRes<()> {
+    if read_schema_version(conn)? < 2 {
+        return Err(KernelError::InvalidInput(
+            "database is schema v1; run migrate_to_latest() / 'checkpoint-fsm migrate' first"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn expected_kernel_cols(table: &str) -> Option<&'static [&'static str]> {
+    match table {
+        "schema_meta" => Some(&["key:TEXT:0:1,value:TEXT:1:0"]),
+        "runs" => Some(&[
+            "run_id:TEXT:0:1,workflow_name:TEXT:1:0,initial_state_json:TEXT:1:0,budget_limit_json:TEXT:1:0,checkpoint_interval:INTEGER:1:0,created_at_ms:INTEGER:1:0",
+            "run_id:TEXT:0:1,workflow_name:TEXT:1:0,initial_state_json:TEXT:1:0,budget_limit_json:TEXT:1:0,checkpoint_interval:INTEGER:1:0,created_at_ms:INTEGER:1:0,state_schema_version:INTEGER:1:0",
+        ]),
+        "branches" => Some(&[
+            "run_id:TEXT:1:1,branch_id:TEXT:1:2,parent_branch_id:TEXT:0:0,fork_seq:INTEGER:1:0,fork_hash:TEXT:1:0,status:TEXT:1:0,halt_reason:TEXT:0:0,created_at_ms:INTEGER:1:0",
+        ]),
+        "journal_entries" => Some(&[
+            "run_id:TEXT:1:1,branch_id:TEXT:1:2,seq:INTEGER:1:3,prev_hash:TEXT:1:0,entry_hash:TEXT:1:0,phase:TEXT:1:0,event_json:TEXT:1:0,state_hash:TEXT:1:0,effects_json:TEXT:1:0,effects_hash:TEXT:1:0,budget_spent_json:TEXT:1:0,recorded_at_ms:INTEGER:1:0",
+        ]),
+        "snapshots" => Some(&[
+            "run_id:TEXT:1:1,branch_id:TEXT:1:2,seq:INTEGER:1:3,state_json:TEXT:1:0,state_hash:TEXT:1:0",
+        ]),
+        "effect_ledger" => Some(&[
+            "idempotency_key:TEXT:0:1,run_id:TEXT:1:0,branch_id:TEXT:1:0,seq:INTEGER:1:0,effect_index:INTEGER:1:0,effect_json:TEXT:1:0,status:TEXT:1:0,attempts:INTEGER:1:0,outcome_event_json:TEXT:0:0,usage_json:TEXT:0:0,error_text:TEXT:0:0,applied_seq:INTEGER:0:0,cancelled_at_seq:INTEGER:0:0,updated_at_ms:INTEGER:1:0",
+        ]),
+        "schema_migrations" => Some(&[
+            "id:INTEGER:0:1,from_version:TEXT:1:0,to_version:TEXT:1:0,pre_digest:TEXT:1:0,post_digest:TEXT:1:0,branches_verified:INTEGER:1:0,migrated_at_ms:INTEGER:1:0",
+        ]),
+        _ => None,
+    }
+}
+
+fn read_table_sig(conn: &Connection, table: &str) -> KRes<(String, usize)> {
+    let cols = query_all(conn, &format!("PRAGMA table_info(\"{table}\")"), [], |r| {
+        Ok(format!(
+            "{}:{}:{}:{}",
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?.to_uppercase(),
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(5)?,
+        ))
+    })?;
+    let n = cols.len();
+    Ok((cols.join(","), n))
+}
+
+fn ensure_v2_additive_tables(conn: &Connection) -> KRes<()> {
+    let mut missing = false;
+    for &t in V2_ADDITIVE_TABLE_NAMES {
+        if !table_exists(conn, t)? {
+            missing = true;
+            break;
+        }
+    }
+    if missing {
+        conn.execute_batch(SCHEMA_V2_ADDITIVE_TABLES_SQL)?;
+    }
+    Ok(())
+}
+
+fn init_fresh_or_recover_in_tx(conn: &Connection) -> KRes<()> {
+    match detect_schema_version(conn)?.as_deref() {
+        Some("1") => return Ok(()),
+        Some("2") => {
+            ensure_v2_additive_tables(conn)?;
+            return Ok(());
+        }
+        Some(other) => {
+            return Err(KernelError::InvalidInput(format!(
+                "unsupported schema_version '{other}'"
+            )));
+        }
+        None => {}
+    }
+    let existing: Vec<String> = query_all(
+        conn,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        [],
+        |r| Ok(r.get::<_, String>(0)?),
+    )?;
+    let mut needs_runs_col_alter = false;
+    for name in &existing {
+        let Some(allowed_specs) = expected_kernel_cols(name) else {
+            return Err(KernelError::InvalidInput(format!(
+                "refusing to initialize non-kernel database containing table '{name}'"
+            )));
+        };
+        let has_rows: i64 = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM \"{name}\")"),
+            [],
+            |r| r.get(0),
+        )?;
+        if has_rows != 0 {
+            return Err(tamper(
+                "corrupt schema_meta: missing schema_version on non-empty database",
+            ));
+        }
+        let (sig, col_count) = read_table_sig(conn, name)?;
+        if !allowed_specs.iter().any(|&spec| spec == sig) {
+            return Err(KernelError::InvalidInput(format!(
+                "existing empty table '{name}' does not match checkpoint-fsm schema"
+            )));
+        }
+        if name == "runs" && col_count == 6 {
+            needs_runs_col_alter = true;
+        }
+    }
+    if needs_runs_col_alter {
+        conn.execute_batch(
+            "ALTER TABLE runs ADD COLUMN state_schema_version INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    conn.execute_batch(SCHEMA_V2_CORE_SQL)?;
+    conn.execute_batch(SCHEMA_V2_ADDITIVE_TABLES_SQL)?;
+    conn.execute(
+        "INSERT INTO schema_meta(key,value) VALUES('schema_version',?1)",
+        [SCHEMA_VERSION],
+    )?;
+    Ok(())
 }
 
 impl JournalEntry {
@@ -200,20 +385,47 @@ impl Journal {
         Self::init(Connection::open_in_memory()?)
     }
     fn init(conn: Connection) -> KRes<Self> {
-        let p = "PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;";
-        conn.execute_batch(p)?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        let q = "SELECT value FROM schema_meta WHERE key='schema_version'";
-        let ver: Option<String> = conn.query_row(q, [], |r| r.get(0)).optional()?;
-        match ver.as_deref() {
-            None => {
-                let ins = "INSERT INTO schema_meta VALUES('schema_version',?1)";
-                conn.execute(ins, [SCHEMA_VERSION])?;
+        use rusqlite::ErrorCode as EC;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA trusted_schema=OFF;")?;
+        let p = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;";
+        for tries in 0..101u32 {
+            let res = (|| -> KRes<()> {
+                conn.execute_batch(p)?;
+                match detect_schema_version(&conn)?.as_deref() {
+                    Some("1") => Ok(()),
+                    Some("2") => {
+                        let mut missing = false;
+                        for &t in V2_ADDITIVE_TABLE_NAMES {
+                            if !table_exists(&conn, t)? {
+                                missing = true;
+                                break;
+                            }
+                        }
+                        if missing {
+                            with_immediate_tx_conn(&conn, ensure_v2_additive_tables)?;
+                        }
+                        Ok(())
+                    }
+                    Some(v) => Err(KernelError::InvalidInput(format!(
+                        "unsupported schema_version '{v}'"
+                    ))),
+                    None => with_immediate_tx_conn(&conn, init_fresh_or_recover_in_tx),
+                }
+            })();
+            match res {
+                Ok(()) => return Ok(Self { conn }),
+                Err(KernelError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+                    if tries < 100 && matches!(e.code, EC::DatabaseBusy | EC::DatabaseLocked) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
             }
-            Some(SCHEMA_VERSION) => {}
-            Some(v) => return Err(KernelError::InvalidInput(format!("bad schema '{v}'"))),
         }
-        Ok(Self { conn })
+        unreachable!()
+    }
+    pub fn schema_version(&self) -> KRes<String> {
+        Ok(read_schema_version(&self.conn)?.to_string())
     }
     /// Opt-in weaker durability (`PRAGMA synchronous = NORMAL`) for throughput benchmarking only.
     pub fn set_synchronous_normal(&self) -> KRes<()> {
@@ -224,12 +436,7 @@ impl Journal {
         &self.conn
     }
     pub(crate) fn with_immediate_tx<T>(&self, f: impl FnOnce(&Connection) -> KRes<T>) -> KRes<T> {
-        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let mut guard = TxGuard(&self.conn, false);
-        let v = f(&self.conn)?;
-        self.conn.execute_batch("COMMIT;")?;
-        guard.1 = true;
-        Ok(v)
+        with_immediate_tx_conn(&self.conn, f)
     }
     pub fn verify_integrity(&self) -> KRes<()> {
         let q = "PRAGMA integrity_check";
@@ -238,6 +445,84 @@ impl Journal {
             return Err(tamper(format!("integrity_check: {res}")));
         }
         Ok(())
+    }
+
+    pub fn list_schema_migrations(&self) -> KRes<Vec<SchemaMigrationRecord>> {
+        if !table_exists(&self.conn, "schema_migrations")? {
+            return Ok(vec![]);
+        }
+        let q = "SELECT id,from_version,to_version,pre_digest,post_digest,branches_verified,migrated_at_ms FROM schema_migrations ORDER BY id";
+        query_all(&self.conn, q, [], |r| {
+            Ok(SchemaMigrationRecord {
+                id: u64_col(r, 0)?,
+                from_version: r.get(1)?,
+                to_version: r.get(2)?,
+                pre_digest: r.get(3)?,
+                post_digest: r.get(4)?,
+                branches_verified: u64_col(r, 5)?,
+                migrated_at_ms: u64_col(r, 6)?,
+            })
+        })
+    }
+
+    pub fn migrate_to_latest(&self, now_ms: u64) -> KRes<MigrationReport> {
+        validate_safe_u64(now_ms)?;
+        self.verify_integrity()?;
+        let pre_tips = verify_all_branches_on(&self.conn)?;
+        let pre_digest = hash_migration_digest(&pre_tips)?;
+        if read_schema_version(&self.conn)? == 2 {
+            return Ok(MigrationReport {
+                from_version: "2".into(),
+                to_version: "2".into(),
+                migrated: false,
+                branches_verified: pre_tips.len(),
+                pre_digest: pre_digest.clone(),
+                post_digest: pre_digest,
+                migrated_at_ms: now_ms,
+            });
+        }
+        self.with_immediate_tx(|c| {
+            let ver = read_schema_version(c)?;
+            let tips_before = verify_all_branches_on(c)?;
+            let locked_pre = hash_migration_digest(&tips_before)?;
+            if ver == 2 {
+                return Ok(MigrationReport {
+                    from_version: "2".into(),
+                    to_version: "2".into(),
+                    migrated: false,
+                    branches_verified: tips_before.len(),
+                    pre_digest: locked_pre.clone(),
+                    post_digest: locked_pre,
+                    migrated_at_ms: now_ms,
+                });
+            }
+            c.execute_batch(
+                "ALTER TABLE runs ADD COLUMN state_schema_version INTEGER NOT NULL DEFAULT 1;",
+            )?;
+            c.execute_batch(SCHEMA_V2_ADDITIVE_TABLES_SQL)?;
+            c.execute(
+                "UPDATE schema_meta SET value=?1 WHERE key='schema_version'",
+                [SCHEMA_VERSION],
+            )?;
+            let tips_after = verify_all_branches_on(c)?;
+            let post_digest = hash_migration_digest(&tips_after)?;
+            if post_digest != locked_pre {
+                return Err(tamper("migration post_digest mismatch"));
+            }
+            c.execute(
+                "INSERT INTO schema_migrations(from_version,to_version,pre_digest,post_digest,branches_verified,migrated_at_ms) VALUES('1','2',?1,?2,?3,?4)",
+                params![&locked_pre, &post_digest, tips_after.len() as i64, now_ms as i64],
+            )?;
+            Ok(MigrationReport {
+                from_version: "1".into(),
+                to_version: "2".into(),
+                migrated: true,
+                branches_verified: tips_after.len(),
+                pre_digest: locked_pre,
+                post_digest,
+                migrated_at_ms: now_ms,
+            })
+        })
     }
 
     pub fn create_run<W: Workflow>(
@@ -255,19 +540,29 @@ impl Journal {
         lim.validate()?;
         validate_safe_u64(interval)?;
         validate_safe_u64(now)?;
+        let sver = W::STATE_SCHEMA_VERSION;
         let init = wf.initial_state();
         wf.check_invariants(&init)
             .map_err(KernelError::InvariantViolation)?;
         let (init_j, lim_j) = (canonical_json_string(&init)?, canonical_json_string(&lim)?);
-        let rh = hash_run_header(run, wf.name(), &lim, interval)?;
+        let rh = hash_run_header_versioned(run, wf.name(), &lim, interval, sver)?;
         let (ci, t, ph) = (interval as i64, now as i64, W::phase(&init).as_str());
         let fx: &[W::Effect] = &[];
         let m = (0, rh, ph, "null".into());
         let d = (&init, init_j.as_str(), fx);
         self.with_immediate_tx(|c| {
-            let r1 = "INSERT INTO runs VALUES(?1,?2,?3,?4,?5,?6)";
+            let db_ver = read_schema_version(c)?;
+            if sver > 1 && db_ver < 2 {
+                require_schema_v2(c)?;
+            }
+            if db_ver == 1 {
+                let r1 = "INSERT INTO runs(run_id,workflow_name,initial_state_json,budget_limit_json,checkpoint_interval,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6)";
+                c.execute(r1, params![run, wf.name(), &init_j, &lim_j, ci, t])?;
+            } else {
+                let r1 = "INSERT INTO runs(run_id,workflow_name,initial_state_json,budget_limit_json,checkpoint_interval,created_at_ms,state_schema_version) VALUES(?1,?2,?3,?4,?5,?6,?7)";
+                c.execute(r1, params![run, wf.name(), &init_j, &lim_j, ci, t, i64::from(sver)])?;
+            }
             let r2 = "INSERT INTO branches VALUES(?1,'main',NULL,0,?2,'active',NULL,?3)";
-            c.execute(r1, params![run, wf.name(), &init_j, &lim_j, ci, t])?;
             c.execute(r2, params![run, &m.1, t])?;
             JournalEntry::create_and_persist((c, run, "main"), m, d, (BudgetSpent::ZERO, now, true))
         })
@@ -280,8 +575,13 @@ impl Journal {
         query_branch((&self.conn, run, br))
     }
     pub fn list_runs(&self) -> KRes<Vec<RunRecord>> {
-        let q = "SELECT * FROM runs ORDER BY created_at_ms, run_id";
-        query_all(&self.conn, q, [], row_run)
+        let base = if read_schema_version(&self.conn)? == 1 {
+            Q_RUN_V1
+        } else {
+            Q_RUN_V2
+        };
+        let q = format!("{base} ORDER BY created_at_ms, run_id");
+        query_all(&self.conn, &q, [], row_run)
     }
     pub fn list_branches(&self, id: &str) -> KRes<Vec<BranchRecord>> {
         let q = "SELECT * FROM branches WHERE run_id=?1 ORDER BY created_at_ms, branch_id";
@@ -297,11 +597,7 @@ impl Journal {
         br: &str,
         up_to: Option<u64>,
     ) -> KRes<Vec<JournalEntry>> {
-        let rh = query_run(&self.conn, run)?.header_hash()?;
-        let segs = resolve_segments_on((&self.conn, run, br), up_to)?;
-        let es = load_entries_from(&self.conn, run, &rh, &segs, 0)?;
-        verify_chain(&es, Some(&rh))?;
-        Ok(es)
+        resolve_history_on((&self.conn, run, br), up_to)
     }
 
     pub fn fork_branch(
@@ -322,7 +618,10 @@ impl Journal {
             let rh = query_run(c, run)?.header_hash()?;
             let segs = resolve_segments_on((c, run, from), Some(at))?;
             let hist = load_entries_from(c, run, &rh, &segs, at)?;
-            let fe = hist.last().filter(|e| e.seq == at).ok_or_else(|| KernelError::NotFound(format!("seq {at}")))?;
+            let fe = hist
+                .last()
+                .filter(|e| e.seq == at)
+                .ok_or_else(|| KernelError::NotFound(format!("seq {at}")))?;
             verify_chain(&hist, (at == 0).then_some(rh.as_str()))?;
             let (aseq, t) = (at as i64, now as i64);
             let bq = "INSERT INTO branches VALUES(?1,?2,?3,?4,?5,'active',NULL,?6)";
@@ -332,9 +631,12 @@ impl Journal {
                 for (br, lo, hi_opt) in &segs {
                     let Some(hi) = hi_opt else { continue };
                     let p = params![run, &br.branch_id, *lo as i64, *hi as i64, aseq];
-                    let rows = query_all(c, rq, p, |r| Ok((u64_col(r, 0)?, u64_col(r, 1)?, r.get::<_, String>(2)?)))?;
+                    let rows = query_all(c, rq, p, |r| {
+                        Ok((u64_col(r, 0)?, u64_col(r, 1)?, r.get::<_, String>(2)?))
+                    })?;
                     for (ss, idx, ej) in rows {
-                        let k = effect_idempotency_key_value(run, new_br, ss, idx, &parse_json(&ej)?)?;
+                        let k =
+                            effect_idempotency_key_value(run, new_br, ss, idx, &parse_json(&ej)?)?;
                         let (s, i, nc) = (ss as i64, idx as i64, None::<i64>);
                         c.execute(Q_INS_EFF, params![&k, run, new_br, s, i, &ej, "pending", nc, t])?;
                     }
@@ -357,6 +659,39 @@ impl Journal {
     }
 }
 
+pub(crate) fn resolve_history_on(
+    (c, run, br): BRef<'_>,
+    up_to: Option<u64>,
+) -> KRes<Vec<JournalEntry>> {
+    let rh = query_run(c, run)?.header_hash()?;
+    let segs = resolve_segments_on((c, run, br), up_to)?;
+    let es = load_entries_from(c, run, &rh, &segs, 0)?;
+    verify_chain(&es, Some(&rh))?;
+    Ok(es)
+}
+
+fn verify_all_branches_on(c: &Connection) -> KRes<Vec<(String, String, u64, String)>> {
+    let run_ids: Vec<String> = query_all(c, "SELECT run_id FROM runs ORDER BY run_id", [], |r| {
+        Ok(r.get::<_, String>(0)?)
+    })?;
+    for rid in &run_ids {
+        let _ = query_run(c, rid)?.header_hash()?;
+    }
+    let pairs: Vec<(String, String)> = query_all(
+        c,
+        "SELECT run_id, branch_id FROM branches ORDER BY run_id, branch_id",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    let mut tips = Vec::with_capacity(pairs.len());
+    for (rid, bid) in pairs {
+        let hist = resolve_history_on((c, &rid, &bid), None)?;
+        let tip = hist.last().ok_or_else(|| tamper("empty branch history"))?;
+        tips.push((rid, bid, tip.seq, tip.entry_hash.clone()));
+    }
+    Ok(tips)
+}
+
 pub(crate) fn append_step_in_tx<W: Workflow>(
     (c, run_id, br_id): BRef<'_>,
     wf: &W,
@@ -368,9 +703,7 @@ pub(crate) fn append_step_in_tx<W: Workflow>(
     validate_safe_u64(now)?;
     u.validate()?;
     let run = query_run(c, run_id)?;
-    if run.workflow_name != wf.name() {
-        return Err(KernelError::InvalidInput("workflow mismatch".into()));
-    }
+    check_workflow_match(&run, wf)?;
     let br = query_branch((c, run_id, br_id))?;
     if br.status != BranchStatus::Active {
         let status = br.status.as_str().into();
@@ -535,11 +868,10 @@ pub(crate) fn resolve_segments_on(
     Ok(out)
 }
 
-pub(crate) fn load_snapshot_tail_on<W: Workflow>(
+pub(crate) fn load_raw_snapshot_tail_on(
     (c, run, br): BRef<'_>,
-    _wf: &W,
     up_to: Option<u64>,
-) -> KRes<Tail<W::State>> {
+) -> KRes<RawTail> {
     let sq = "SELECT seq,state_json,state_hash FROM snapshots WHERE run_id=?1 AND branch_id=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq DESC LIMIT 1";
     let run_rec = query_run(c, run)?;
     let rh = run_rec.header_hash()?;
@@ -563,6 +895,17 @@ pub(crate) fn load_snapshot_tail_on<W: Workflow>(
     if tail[0].seq != snap_seq || h != snap_h || h != tail[0].state_hash {
         return Err(tamper(format!("snapshot tamper at seq {snap_seq}")));
     }
+    Ok((snap_seq, snap_j, tail))
+}
+
+pub(crate) fn load_snapshot_tail_on<W: Workflow>(
+    (c, run, br): BRef<'_>,
+    wf: &W,
+    up_to: Option<u64>,
+) -> KRes<Tail<W::State>> {
+    let run_rec = query_run(c, run)?;
+    check_workflow_match(&run_rec, wf)?;
+    let (snap_seq, snap_j, tail) = load_raw_snapshot_tail_on((c, run, br), up_to)?;
     Ok((snap_seq, parse_json(&snap_j)?, tail))
 }
 
@@ -598,8 +941,13 @@ fn query_one<T, P: Params>(
         .ok_or(KernelError::NotFound(msg))?
 }
 pub(crate) fn query_run(c: &Connection, id: &str) -> KRes<RunRecord> {
-    let q = "SELECT * FROM runs WHERE run_id=?1";
-    query_one(c, q, [id], row_run, format!("run '{id}'"))
+    let base = if read_schema_version(c)? == 1 {
+        Q_RUN_V1
+    } else {
+        Q_RUN_V2
+    };
+    let q = format!("{base} WHERE run_id=?1");
+    query_one(c, &q, [id], row_run, format!("run '{id}'"))
 }
 pub(crate) fn query_branch((c, run, br): BRef<'_>) -> KRes<BranchRecord> {
     let q = "SELECT * FROM branches WHERE run_id=?1 AND branch_id=?2";
@@ -613,6 +961,11 @@ fn row_run(r: &Row<'_>) -> KRes<RunRecord> {
     if checkpoint_interval == 0 {
         return Err(tamper("checkpoint_interval must be >= 1"));
     }
+    let sv_u64 = u64_col(r, 6)?;
+    let state_schema_version = u32::try_from(sv_u64)
+        .ok()
+        .filter(|&v| v >= 1)
+        .ok_or_else(|| tamper(format!("invalid state_schema_version {sv_u64}")))?;
     Ok(RunRecord {
         run_id: r.get(0)?,
         workflow_name: r.get(1)?,
@@ -620,6 +973,7 @@ fn row_run(r: &Row<'_>) -> KRes<RunRecord> {
         budget_limit,
         checkpoint_interval,
         created_at_ms: u64_col(r, 5)?,
+        state_schema_version,
     })
 }
 fn row_branch(r: &Row<'_>) -> KRes<BranchRecord> {

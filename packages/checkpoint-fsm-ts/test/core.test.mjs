@@ -250,3 +250,68 @@ test("M-1 runner halt regression: forking at halt tip requeues all sibling effec
   assert.equal(s2.final_state.phase, "Done");
   j.close();
 });
+
+test("schema v1 non-mutating open, atomic migrateToLatest, and fail-closed stateSchemaVersion binding", () => {
+  const j = Journal.openInMemory();
+  assert.equal(j.readSchemaVersion(), 2);
+
+  // Build an explicit legacy v1 database using node:sqlite and open non-mutatingly.
+  const v1 = Journal.openInMemory();
+  v1.rawDb().exec("DROP TABLE schema_migrations; DROP TABLE effect_ledger; DROP TABLE snapshots; DROP TABLE journal_entries; DROP TABLE branches; DROP TABLE runs; DROP TABLE schema_meta;");
+  v1.rawDb().exec(`
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE runs (run_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, initial_state_json TEXT NOT NULL, budget_limit_json TEXT NOT NULL, checkpoint_interval INTEGER NOT NULL, created_at_ms INTEGER NOT NULL);
+    CREATE TABLE branches (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, parent_branch_id TEXT, fork_seq INTEGER NOT NULL, fork_hash TEXT NOT NULL, status TEXT NOT NULL, halt_reason TEXT, created_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, branch_id), FOREIGN KEY (run_id) REFERENCES runs(run_id));
+    CREATE TABLE journal_entries (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL, phase TEXT NOT NULL, event_json TEXT NOT NULL, state_hash TEXT NOT NULL, effects_json TEXT NOT NULL, effects_hash TEXT NOT NULL, budget_spent_json TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, branch_id, seq), FOREIGN KEY (run_id, branch_id) REFERENCES branches(run_id, branch_id));
+    CREATE TABLE snapshots (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, state_json TEXT NOT NULL, state_hash TEXT NOT NULL, PRIMARY KEY (run_id, branch_id, seq), FOREIGN KEY (run_id, branch_id, seq) REFERENCES journal_entries(run_id, branch_id, seq));
+    CREATE TABLE effect_ledger (idempotency_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, effect_index INTEGER NOT NULL, effect_json TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, outcome_event_json TEXT, usage_json TEXT, error_text TEXT, applied_seq INTEGER, cancelled_at_seq INTEGER, updated_at_ms INTEGER NOT NULL, UNIQUE (run_id, branch_id, seq, effect_index), FOREIGN KEY (run_id, branch_id) REFERENCES branches(run_id, branch_id));
+    INSERT INTO schema_meta VALUES ('schema_version', '1');
+  `);
+  assert.equal(v1.readSchemaVersion(), 1);
+  v1.createRun(miniWorkflow, "v1-run", BudgetLimit.UNLIMITED, 2, 100);
+  v1.appendStep(miniWorkflow, "v1-run", "main", { type: "Start" }, { cost_micro_usd: 0, input_tokens: 0, output_tokens: 0, wall_clock_ms: 0 }, 101);
+
+  const miniV2 = defineWorkflow({
+    name: "ts-mini",
+    stateSchemaVersion: 2,
+    phases: ["Init", "Working", "Done", "Failed"],
+    matrix: MINI_MATRIX,
+    initialState: () => ({ phase: "Init", attempts: 0, max_attempts: 2, out: null }),
+    handlers: {
+      Init: (s) => stepOutput({ ...s, phase: "Working", attempts: 1 }, [{ type: "Run", attempt: 1 }]),
+      Working: (s, ev) => stepOutput({ ...s, phase: "Done", out: ev.value ?? "ok" }, []),
+    },
+    checkInvariants: () => null,
+  });
+
+  // Creating a v2 workflow run on v1 DB fails closed.
+  assert.throws(() => v1.createRun(miniV2, "blocked-v2", BudgetLimit.UNLIMITED, 2, 102), /schema v1/);
+
+  // Migrate v1 -> v2 atomically and verify idempotency.
+  const mig = v1.migrateToLatest(200);
+  assert.equal(mig.migrated, true);
+  assert.equal(mig.from_version, "1");
+  assert.equal(mig.to_version, "2");
+  assert.equal(mig.pre_digest, mig.post_digest);
+  assert.equal(mig.branches_verified, 1);
+  const mig2 = v1.migrateToLatest(201);
+  assert.equal(mig2.migrated, false);
+
+  // Fail-closed state_schema_version mismatch on appendStep, replayBranch, AND Runner.driveBranch!
+  assert.throws(
+    () => v1.appendStep(miniV2, "v1-run", "main", { type: "Ok", value: "bad" }, { cost_micro_usd: 0, input_tokens: 0, output_tokens: 0, wall_clock_ms: 0 }, 202),
+    /state_schema_version mismatch/,
+  );
+  assert.throws(() => replayBranch(v1, miniV2, "v1-run", "main", null, "full_audit"), /state_schema_version mismatch/);
+  assert.throws(() => replayBranch(v1, miniV2, "v1-run", "main", null, "from_latest_snapshot"), /state_schema_version mismatch/);
+  const mismatchRunner = new Runner(v1, miniV2, {
+    execute() { throw new Error("executor must never run on schema version mismatch"); },
+  }, new VirtualClock(300));
+  assert.throws(() => mismatchRunner.driveBranch("v1-run", "main"), /state_schema_version mismatch/);
+
+  // Creating a v2 workflow run now succeeds cleanly.
+  v1.createRun(miniV2, "v2-run", BudgetLimit.UNLIMITED, 2, 205);
+  assert.equal(v1.getRun("v2-run").state_schema_version, 2);
+  v1.close();
+  j.close();
+});

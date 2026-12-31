@@ -76,5 +76,72 @@
       "attempt": 1
     },
     "expected_idempotency_digest": "59942e13af1d4f869e8948380b77c131a6441f086b77aa4791734e473ff61dc7"
+  },
+  "run_header_v1_vector": {
+    "run_id": "vec-run-1",
+    "workflow_name": "agent-fix",
+    "budget_limit": {
+      "max_cost_micro_usd": 500000,
+      "max_tokens": 50000,
+      "max_wall_clock_ms": 60000,
+      "max_steps": 32
+    },
+    "checkpoint_interval": 16,
+    "state_schema_version": 1,
+    "expected_run_header_hash": "69a282d4881b1078a6c568a55eac03e101e18a355cffb432f7357273b0fb743b"
+  },
+  "run_header_v2_vector": {
+    "run_id": "vec-run-2",
+    "workflow_name": "agent-fix",
+    "budget_limit": {
+      "max_cost_micro_usd": 500000,
+      "max_tokens": 50000,
+      "max_wall_clock_ms": 60000,
+      "max_steps": 32
+    },
+    "checkpoint_interval": 16,
+    "state_schema_version": 2,
+    "expected_run_header_hash": "46aede739064cbc16e5457b46e3d2043a3287828e764802f5d376cf837a337e1"
+  },
+  "migration_digest_v2_vector": {
+    "branch_tips": [
+      [
+        "-run",
+        "main",
+        3,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      [
+        "🚀-run",
+        "main",
+        2,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      [
+        "alpha",
+        "alt",
+        5,
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      [
+        "alpha",
+        "main",
+        4,
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      ]
+    ],
+    "expected_migration_digest": "9f09a089c37c709059f1c679425fbd250697758bb1fe28859deed31ddb6c26f0"
+  },
+  "upcast_v2_vector": {
+    "state": {
+      "phase": "Active",
+      "count": 7,
+      "schema_tag": "v2",
+      "labels": [
+        "x",
+        "y"
+      ]
+    },
+    "expected_upcast_hash": "7a743ecf81a4784e7f88648c14fdccbf540c907163e4f04668437f091ebdf8e2"
   }
 }

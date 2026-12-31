@@ -512,6 +512,52 @@ fn rust_matches_shared_golden_canonical_and_hash_vectors() {
     )
     .unwrap();
     assert_eq!(key, kv["expected_idempotency_digest"].as_str().unwrap());
+
+    for k in ["run_header_v1_vector", "run_header_v2_vector"] {
+        let rv = &doc[k];
+        let lim: BudgetLimit = serde_json::from_value(rv["budget_limit"].clone()).unwrap();
+        let rh = checkpoint_fsm::hash_run_header_versioned(
+            rv["run_id"].as_str().unwrap(),
+            rv["workflow_name"].as_str().unwrap(),
+            &lim,
+            rv["checkpoint_interval"].as_u64().unwrap(),
+            rv["state_schema_version"].as_u64().unwrap() as u32,
+        )
+        .unwrap();
+        assert_eq!(
+            rh,
+            rv["expected_run_header_hash"].as_str().unwrap(),
+            "{k} mismatch"
+        );
+    }
+
+    let mv = &doc["migration_digest_v2_vector"];
+    let tips: Vec<(String, String, u64, String)> = mv["branch_tips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let a = row.as_array().unwrap();
+            (
+                a[0].as_str().unwrap().to_string(),
+                a[1].as_str().unwrap().to_string(),
+                a[2].as_u64().unwrap(),
+                a[3].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        checkpoint_fsm::hash_migration_digest(&tips).unwrap(),
+        mv["expected_migration_digest"].as_str().unwrap(),
+        "migration_digest_v2_vector mismatch"
+    );
+
+    let uv = &doc["upcast_v2_vector"];
+    assert_eq!(
+        checkpoint_fsm::hash_upcast_state(&uv["state"]).unwrap(),
+        uv["expected_upcast_hash"].as_str().unwrap(),
+        "upcast_v2_vector mismatch"
+    );
 }
 
 proptest! {

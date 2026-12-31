@@ -4,7 +4,7 @@ use crate::error::KernelError;
 use crate::fsm::Workflow;
 use crate::journal::{
     BranchStatus, EffectRecord, EffectStatus, Journal, append_step_in_tx, cancel_pending_on,
-    load_snapshot_tail_on, query_branch, query_run, row_effect,
+    check_workflow_match, load_snapshot_tail_on, query_branch, query_run, row_effect,
 };
 use crate::replay::fold_entries;
 use rusqlite::{OptionalExtension, Params, params};
@@ -82,18 +82,8 @@ pub trait CrashHook {
 pub struct NoopHook;
 impl CrashHook for NoopHook {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunSummary<S> {
-    pub run_id: String,
-    pub branch_id: String,
-    pub status: BranchStatus,
-    pub tip_seq: u64,
-    pub final_state: S,
-    pub budget_spent: BudgetSpent,
-    pub effects_executed: u64,
-    pub effects_folded: u64,
-    pub budget_violation: Option<BudgetViolation>,
-    pub halt_reason: Option<String>,
+dto! {
+    pub struct RunSummary<S> { pub run_id: String, pub branch_id: String, pub status: BranchStatus, pub tip_seq: u64, pub final_state: S, pub budget_spent: BudgetSpent, pub effects_executed: u64, pub effects_folded: u64, pub budget_violation: Option<BudgetViolation>, pub halt_reason: Option<String> }
 }
 
 pub struct Runner<'a, W: Workflow, E: EffectExecutor<W>, C: Clock> {
@@ -110,25 +100,16 @@ fn decode<T: serde::de::DeserializeOwned>(s: &str) -> KRes<T> {
     serde_json::from_str(s).map_err(|e| KernelError::TamperDetected(e.to_string()))
 }
 fn is_reducer_err(e: &KernelError) -> bool {
+    use KernelError as K;
     matches!(
         e,
-        KernelError::Transition(_)
-            | KernelError::IllegalTransition { .. }
-            | KernelError::InvariantViolation(_)
+        K::Transition(_) | K::IllegalTransition { .. } | K::InvariantViolation(_)
     )
 }
 
 impl<'a, W: Workflow, E: EffectExecutor<W>, C: Clock> Runner<'a, W, E, C> {
     pub fn new(j: &'a Journal, wf: &'a W, ex: &'a mut E, clk: &'a C) -> Self {
-        let policy = EffectRecoveryPolicy::RetryWithIdempotencyKey;
-        Self {
-            j,
-            wf,
-            ex,
-            clk,
-            policy,
-            hook: None,
-        }
+        mk! { Self { j, wf, ex, clk, policy: EffectRecoveryPolicy::RetryWithIdempotencyKey, hook: None } }
     }
     pub fn with_recovery_policy(mut self, policy: EffectRecoveryPolicy) -> Self {
         self.policy = policy;
@@ -183,6 +164,8 @@ impl<'a, W: Workflow, E: EffectExecutor<W>, C: Clock> Runner<'a, W, E, C> {
     }
 
     pub fn drive_branch(&mut self, run: &str, br: &str) -> KRes<RunSummary<W::State>> {
+        let run_rec = query_run(self.j.conn(), run)?;
+        check_workflow_match(&run_rec, self.wf)?;
         let (mut execs, mut folds, mut viol) = (0u64, 0u64, None);
         while self.j.get_branch(run, br)?.status == BranchStatus::Active {
             let c = self.j.conn();
@@ -322,17 +305,6 @@ impl<'a, W: Workflow, E: EffectExecutor<W>, C: Clock> Runner<'a, W, E, C> {
         let rec = query_branch(b)?;
         let (_, snap_st, tail) = load_snapshot_tail_on(b, self.wf, None)?;
         let (tip, final_state) = fold_entries(self.wf, snap_st, &tail)?;
-        Ok(RunSummary {
-            run_id: run.into(),
-            branch_id: br.into(),
-            status: rec.status,
-            tip_seq: tip.seq,
-            final_state,
-            budget_spent: tip.budget_spent,
-            effects_executed: ex,
-            effects_folded: fo,
-            budget_violation: viol,
-            halt_reason: rec.halt_reason,
-        })
+        ok_mk! { RunSummary { run_id: run.into(), branch_id: br.into(), status: rec.status, tip_seq: tip.seq, final_state, budget_spent: tip.budget_spent, effects_executed: ex, effects_folded: fo, budget_violation: viol, halt_reason: rec.halt_reason } }
     }
 }

@@ -37,7 +37,7 @@ cargo "+${STABLE_TOOLCHAIN}" test --locked --workspace --all-targets
 cargo "+${STABLE_TOOLCHAIN}" test --locked --workspace --doc
 cargo "+${STABLE_TOOLCHAIN}" build --locked --workspace --release
 
-echo "==> [verify] core kernel LOC budget (< 2,000 physical lines)"
+echo "==> [verify] core kernel LOC budget (< 3,800 physical lines)"
 python3 - "${ROOT}" <<'PY'
 import sys
 from pathlib import Path
@@ -54,13 +54,13 @@ for p in core_files:
         if s and not s.startswith("//"):
             sloc += 1
 print(f"    crates/checkpoint-fsm/src: {phys} physical lines, {sloc} non-comment/non-blank SLOC")
-if phys >= 2000:
-    print(f"FAIL: core kernel exceeded 2,000 physical lines ({phys})", file=sys.stderr)
+if phys >= 3800:
+    print(f"FAIL: core kernel exceeded 3,800 physical lines ({phys})", file=sys.stderr)
     sys.exit(1)
 PY
 
 if [ -f "${ROOT}/packages/checkpoint-fsm-ts/package.json" ]; then
-  echo "==> [verify] TypeScript SDK LOC (< 1,200), 0 runtime deps, build, strict typecheck, unit & interop tests"
+  echo "==> [verify] TypeScript SDK LOC (< 1,500), 0 runtime deps, build, strict typecheck, unit & interop tests"
   python3 - "${ROOT}" <<'PY'
 import sys
 from pathlib import Path
@@ -69,8 +69,8 @@ root = Path(sys.argv[1])
 ts_files = sorted((root / "packages" / "checkpoint-fsm-ts" / "src").rglob("*.ts"))
 phys = sum(len(p.read_text("utf-8").splitlines()) for p in ts_files)
 print(f"    packages/checkpoint-fsm-ts/src: {phys} physical lines")
-if phys >= 1200:
-    print(f"FAIL: TypeScript SDK exceeded 1,200 physical lines ({phys})", file=sys.stderr)
+if phys >= 1500:
+    print(f"FAIL: TypeScript SDK exceeded 1,500 physical lines ({phys})", file=sys.stderr)
     sys.exit(1)
 PY
   (

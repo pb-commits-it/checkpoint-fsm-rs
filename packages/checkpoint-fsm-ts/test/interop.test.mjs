@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  BudgetLimit,
   Journal,
   Runner,
   VirtualClock,
@@ -15,7 +16,10 @@ import {
   effectIdempotencyKey,
   hashEffects,
   hashEntry,
+  hashMigrationDigest,
+  hashRunHeaderVersioned,
   hashState,
+  hashUpcastState,
   replayBranch,
   stepOutput,
 } from "../dist/index.js";
@@ -171,6 +175,18 @@ test("golden canonical JSON, SHA-256 hash chain, and idempotency key vectors mat
     effectIdempotencyKey(kv.run_id, kv.branch_id, kv.seq, kv.effect_index, kv.effect),
     kv.expected_idempotency_digest,
   );
+  for (const key of ["run_header_v1_vector", "run_header_v2_vector"]) {
+    const rv = vectors[key];
+    assert.equal(
+      hashRunHeaderVersioned(rv.run_id, rv.workflow_name, rv.budget_limit, rv.checkpoint_interval, rv.state_schema_version),
+      rv.expected_run_header_hash,
+      `${key} mismatch`,
+    );
+  }
+  const mv = vectors.migration_digest_v2_vector;
+  assert.equal(hashMigrationDigest(mv.branch_tips), mv.expected_migration_digest);
+  const uv = vectors.upcast_v2_vector;
+  assert.equal(hashUpcastState(uv.state), uv.expected_upcast_hash);
 });
 
 test("findRustCli honors CHECKPOINT_FSM_BIN and custom CARGO_TARGET_DIR", () => {
@@ -277,6 +293,31 @@ test("bidirectional Rust <-> TypeScript shared SQLite journal verification, repl
     );
     assert.equal(rustDiff.lca_seq, 1);
     assert.equal(rustDiff.phase_b, "Completed");
+
+    // 5. Bidirectional state_schema_version = 2 run created in TS and verified by Rust CLI!
+    const v2Wf = defineWorkflow({
+      name: "interop-v2-wf",
+      stateSchemaVersion: 2,
+      phases: ["Init", "Done"],
+      matrix: { Init: ["Done"], Done: [] },
+      initialState: () => ({ phase: "Init", count: 0, schema_tag: "v2" }),
+      handlers: {
+        Init: (s, ev) => stepOutput({ ...s, phase: "Done", count: s.count + ev.delta }, []),
+      },
+      checkInvariants: () => null,
+    });
+    const j2 = Journal.open(dbPath);
+    j2.createRun(v2Wf, "ts-v2-run", BudgetLimit.UNLIMITED, 4, 1_700_000_010_000);
+    j2.appendStep(v2Wf, "ts-v2-run", "main", { delta: 7 }, { cost_micro_usd: 10, input_tokens: 2, output_tokens: 1, wall_clock_ms: 1 }, 1_700_000_010_010);
+    const tsV2Rep = replayBranch(j2, v2Wf, "ts-v2-run", "main", null, "full_audit");
+    j2.close();
+    const rustV2Verify = JSON.parse(
+      execFileSync(cli, ["verify-journal", "--db", dbPath, "--run", "ts-v2-run", "--format", "json"], {
+        encoding: "utf8",
+      }),
+    );
+    assert.equal(rustV2Verify.integrity, "ok");
+    assert.equal(rustV2Verify.branches[0].tip_hash, tsV2Rep.tip_hash);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

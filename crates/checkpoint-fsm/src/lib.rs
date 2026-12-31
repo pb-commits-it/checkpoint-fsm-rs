@@ -20,11 +20,24 @@
 //! assert_eq!(m.into_inner(), 3);
 //! ```
 
+macro_rules! dto {
+    ($($(#[$m:meta])* pub struct $n:ident $(<$g:ident>)? { $(pub $f:ident : $t:ty),* $(,)? })*) => {
+        $(#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)] $(#[$m])* pub struct $n $(<$g>)? { $(pub $f: $t),* })*
+    };
+}
+macro_rules! mk {
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { $($t)::+ { $($k $(: $v)?),* } };
+}
+macro_rules! ok_mk {
+    ($($t:ident)::+ { $($k:ident $(: $v:expr)?),* $(,)? }) => { Ok($($t)::+ { $($k $(: $v)?),* }) };
+}
+
 pub mod budget;
 pub mod canonical;
 pub mod error;
 pub mod fsm;
 pub mod journal;
+pub mod migration;
 pub mod replay;
 pub mod runner;
 
@@ -33,5 +46,6 @@ pub use canonical::*;
 pub use error::*;
 pub use fsm::*;
 pub use journal::*;
+pub use migration::*;
 pub use replay::*;
 pub use runner::*;

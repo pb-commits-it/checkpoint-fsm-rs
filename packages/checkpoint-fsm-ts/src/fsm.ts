@@ -42,6 +42,7 @@ export interface Workflow<
   Ef = unknown,
 > {
   readonly name: string;
+  readonly stateSchemaVersion: number;
   readonly phases: readonly P[];
   readonly matrix: TransitionMatrix<P>;
   initialState(): S;
@@ -59,6 +60,7 @@ export interface WorkflowDefinition<
   M extends TransitionMatrix<P>,
 > {
   readonly name: string;
+  readonly stateSchemaVersion?: number;
   readonly phases: readonly P[];
   readonly matrix: M;
   initialState(): S;
@@ -88,9 +90,14 @@ export function defineWorkflow<
   Ef,
   M extends TransitionMatrix<P>,
 >(def: WorkflowDefinition<P, S, Ev, Ef, M>): Workflow<P, S, Ev, Ef> {
+  const stateSchemaVersion = def.stateSchemaVersion ?? 1;
+  if (!Number.isInteger(stateSchemaVersion) || stateSchemaVersion < 1 || stateSchemaVersion > 0xffffffff) {
+    throw new Error(`stateSchemaVersion must be an integer >= 1, got ${stateSchemaVersion}`);
+  }
   const handlerMap = def.handlers as unknown as Record<string, (state: S, event: Ev) => StepOutput<S, Ef>>;
   return {
     name: def.name,
+    stateSchemaVersion,
     phases: def.phases,
     matrix: def.matrix,
     initialState: () => def.initialState(),
@@ -130,6 +137,9 @@ function bfs<P extends string>(seeds: readonly P[], adj: Map<P, P[]>): Set<P> {
 export function validateGraph<P extends string, S extends { readonly phase: P }, Ev, Ef>(
   wf: Workflow<P, S, Ev, Ef>,
 ): void {
+  if (!Number.isInteger(wf.stateSchemaVersion) || wf.stateSchemaVersion < 1 || wf.stateSchemaVersion > 0xffffffff) {
+    throw new Error(`workflow stateSchemaVersion must be >= 1, got ${wf.stateSchemaVersion}`);
+  }
   if (wf.phases.length === 0) throw new Error("workflow declares no phases");
   const terminals = wf.phases.filter((p) => wf.isTerminal(p));
   if (terminals.length === 0) throw new Error("workflow declares no terminal phases");

@@ -12,8 +12,16 @@ pub const GENESIS_PREV_HASH: &str =
 
 const DOM_STATE: &str = "checkpoint-fsm:v1:state";
 const DOM_EFFECTS: &str = "checkpoint-fsm:v1:effects";
+const DOM_RUN_V1: &str = "checkpoint-fsm:v1:run";
+const DOM_RUN_V2: &str = "checkpoint-fsm:v2:run";
+const DOM_MIGRATION_V2: &str = "checkpoint-fsm:v2:migration";
+const DOM_UPCAST_V2: &str = "checkpoint-fsm:v2:upcast";
 
 type CRes<T> = Result<T, CanonicalError>;
+
+pub(crate) fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
 
 pub fn validate_safe_u64(v: u64) -> CRes<u64> {
     if v > MAX_SAFE_INT {
@@ -101,7 +109,7 @@ fn write_canonical(val: &Value, depth: usize, out: &mut String) -> CRes<()> {
         }
         Value::Object(map) => {
             let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            entries.sort_by(|(a, _), (b, _)| cmp_utf16(a, b));
             out.push('{');
             for (i, (k, v)) in entries.iter().enumerate() {
                 out.push_str(if i > 0 { "," } else { "" });
@@ -179,15 +187,68 @@ pub struct EntryHashInput<'a> {
 }
 
 pub fn hash_run_header(run_id: &str, wf: &str, limit: &BudgetLimit, interval: u64) -> CRes<String> {
+    hash_run_header_versioned(run_id, wf, limit, interval, 1)
+}
+
+pub fn hash_run_header_versioned(
+    run_id: &str,
+    wf: &str,
+    limit: &BudgetLimit,
+    interval: u64,
+    state_schema_version: u32,
+) -> CRes<String> {
     if interval == 0 {
+        return Err(CanonicalError::IntegerOutOfRange("0".into()));
+    }
+    if state_schema_version == 0 {
         return Err(CanonicalError::IntegerOutOfRange("0".into()));
     }
     validate_safe_u64(interval)?;
     limit.validate()?;
-    let v = json!({"run_id":run_id,"workflow_name":wf,"budget_limit":limit,"checkpoint_interval":interval});
+    if state_schema_version == 1 {
+        let v = json!({"run_id":run_id,"workflow_name":wf,"budget_limit":limit,"checkpoint_interval":interval});
+        Ok(sha256_domain_hex(DOM_RUN_V1, &canonical_json_value(&v)?))
+    } else {
+        let v = json!({"run_id":run_id,"workflow_name":wf,"budget_limit":limit,"checkpoint_interval":interval,"state_schema_version":state_schema_version});
+        Ok(sha256_domain_hex(DOM_RUN_V2, &canonical_json_value(&v)?))
+    }
+}
+
+pub fn hash_migration_digest(tips: &[(String, String, u64, String)]) -> CRes<String> {
+    let mut rows: Vec<(&str, &str, u64, &str)> = Vec::with_capacity(tips.len());
+    for (run_id, branch_id, tip_seq, tip_hash) in tips {
+        validate_safe_u64(*tip_seq)?;
+        rows.push((
+            run_id.as_str(),
+            branch_id.as_str(),
+            *tip_seq,
+            tip_hash.as_str(),
+        ));
+    }
+    rows.sort_by(|a, b| {
+        cmp_utf16(a.0, b.0)
+            .then_with(|| cmp_utf16(a.1, b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| cmp_utf16(a.3, b.3))
+    });
+    let payload: Vec<Value> = rows
+        .into_iter()
+        .map(|(r, b, s, h)| json!([r, b, s, h]))
+        .collect();
     Ok(sha256_domain_hex(
-        "checkpoint-fsm:v1:run",
-        &canonical_json_value(&v)?,
+        DOM_MIGRATION_V2,
+        &canonical_json_value(&Value::Array(payload))?,
+    ))
+}
+
+pub fn hash_upcast_state<T: Serialize + ?Sized>(s: &T) -> CRes<String> {
+    Ok(sha256_domain_hex(DOM_UPCAST_V2, &canonical_json_string(s)?))
+}
+
+pub fn hash_upcast_state_raw_json(raw: &str) -> CRes<String> {
+    Ok(sha256_domain_hex(
+        DOM_UPCAST_V2,
+        &canonicalize_raw_json(raw)?,
     ))
 }
 

@@ -117,6 +117,14 @@ fn cli_demo_inspect_replay_branch_diff_and_verify_journal_e2e() {
     ]);
     let rep_json: Value = serde_json::from_str(&rep).unwrap();
     assert_eq!(rep_json["final_phase"], Value::String("Completed".into()));
+
+    // CLI migrate on already-v2 DB is idempotent and exits 0.
+    let mig_out = run(&["migrate", "--db", db_s, "--format", "json"]);
+    let mig_json: Value = serde_json::from_str(&mig_out).unwrap();
+    assert_eq!(mig_json["from_version"], Value::String("2".into()));
+    assert_eq!(mig_json["to_version"], Value::String("2".into()));
+    assert_eq!(mig_json["migrated"], Value::Bool(false));
+    assert_eq!(mig_json["branches_verified"], Value::from(2));
 }
 
 #[test]

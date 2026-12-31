@@ -71,6 +71,8 @@ pub trait Workflow {
     type Event: Clone + fmt::Debug + Serialize + DeserializeOwned;
     type Effect: Clone + fmt::Debug + Serialize + DeserializeOwned;
 
+    const STATE_SCHEMA_VERSION: u32 = 1;
+
     fn name(&self) -> &'static str;
     fn phase(state: &Self::State) -> Self::Phase;
     fn initial_state(&self) -> Self::State;
@@ -101,6 +103,9 @@ fn bfs<P: Copy + Eq + Hash>(seeds: &[P], adj: &Adj<P>) -> HashSet<P> {
 }
 
 pub fn validate_graph<W: Workflow>(wf: &W) -> Result<(), GraphError> {
+    if W::STATE_SCHEMA_VERSION < 1 {
+        return Err(GraphError::InvalidSchemaVersion(W::STATE_SCHEMA_VERSION));
+    }
     let all = W::Phase::ALL;
     if all.is_empty() {
         return Err(GraphError::NoPhases);

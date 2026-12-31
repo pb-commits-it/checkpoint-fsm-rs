@@ -33,6 +33,9 @@ export function replayBranch<P extends string, S extends { readonly phase: P }, 
 ): ReplayReport<S> {
   const run = journal.getRun(runId);
   if (run.workflow_name !== wf.name) throw new Error(`workflow mismatch: ${run.workflow_name}`);
+  if (run.state_schema_version !== wf.stateSchemaVersion) {
+    throw new Error(`state_schema_version mismatch: workflow expects ${wf.stateSchemaVersion}, run is ${run.state_schema_version}`);
+  }
   let snapUsed: number | null = null;
   let entries: JournalEntry[];
   let startState: S;

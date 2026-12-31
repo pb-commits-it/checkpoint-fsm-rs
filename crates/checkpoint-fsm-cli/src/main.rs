@@ -22,6 +22,7 @@ USAGE:\n  \
   checkpoint-fsm branch --db <path> --run <id> --from <br> --at <seq> --name <new> [--mode requeue|clean] [--inject <json>]\n  \
   checkpoint-fsm diff --db <path> --run <id> <branch_a> <branch_b> [--format text|json]\n  \
   checkpoint-fsm verify-journal --db <path> --run <id> [--format text|json]\n  \
+  checkpoint-fsm migrate --db <path> [--format text|json]\n  \
   checkpoint-fsm kill9-drill [--dir <path>] [--format text|json]\n  \
   checkpoint-fsm bench [--steps 10000] [--append-iters 300] [--checkpoint-interval 16] [--dir <path>] [--format text|json]\n"
 }
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         "branch" => cmd_branch(rest),
         "diff" => cmd_diff(rest),
         "verify-journal" => cmd_verify(rest),
+        "migrate" => cmd_migrate(rest),
         "kill9-drill" => cmd_kill9_drill(rest),
         "bench" => cmd_bench(rest),
         "_drill-worker" => drill::run_drill_worker(rest),
@@ -522,6 +524,32 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
             "verify-journal OK: {} ({} branches verified, PRAGMA integrity_check=ok)",
             run_id,
             branches.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_migrate(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db <path>")?;
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let report = j
+        .migrate_to_latest(SystemClock.now_ms())
+        .map_err(|e| e.to_string())?;
+    if fmt == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "migrate {}: v{} -> v{} (migrated={}, branches_verified={}, digest={})",
+            db,
+            report.from_version,
+            report.to_version,
+            report.migrated,
+            report.branches_verified,
+            report.post_digest
         );
     }
     Ok(())

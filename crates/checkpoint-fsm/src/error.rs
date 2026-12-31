@@ -33,6 +33,8 @@ pub enum GraphError {
     UnreachablePhase(String),
     #[error("non-terminal phase '{0}' cannot reach any terminal phase")]
     CannotReachTerminal(String),
+    #[error("workflow STATE_SCHEMA_VERSION must be >= 1, got {0}")]
+    InvalidSchemaVersion(u32),
 }
 
 #[derive(Debug, Error)]
