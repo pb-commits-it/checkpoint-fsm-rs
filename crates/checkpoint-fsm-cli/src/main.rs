@@ -3,20 +3,21 @@ mod drill;
 mod workflows;
 
 use checkpoint_fsm::{
-    BudgetLimit, BudgetUsage, Clock, CompactionPolicy, ForkMode, Journal, ReplayMode, Runner,
-    SystemClock, VirtualClock, diff_branches, replay_branch,
+    BranchStatus, BudgetLimit, BudgetUsage, Clock, CompactionPolicy, ForkMode, Journal, ReplayMode,
+    Runner, SystemClock, VirtualClock, diff_branches, replay_branch,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use workflows::{
-    AgentEvent, AgentFixWorkflow, DemoAgentExecutor, PaymentEvent, PaymentSagaWorkflow,
+    AgentEvent, AgentFixWorkflow, DemoAgentExecutor, DemoTravelExecutor, PaymentEvent,
+    PaymentSagaWorkflow, TravelBookingSagaWorkflow, TravelEvent, build_travel_rollback_plan,
 };
 
 fn usage() -> &'static str {
     "checkpoint-fsm 0.1.0 — zero-bloat typed event-sourced workflow kernel CLI\n\n\
 USAGE:\n  \
-  checkpoint-fsm demo --db <path> [--workflow agent-fix|payment-saga] [--format text|json]\n  \
+  checkpoint-fsm demo --db <path> [--workflow agent-fix|payment-saga|travel-saga] [--format text|json]\n  \
   checkpoint-fsm inspect --db <path> --run <id> [--branch main] [--at <seq>] [--format text|json]\n  \
   checkpoint-fsm replay --db <path> --run <id> [--branch main] [--mode full|snapshot] [--format text|json]\n  \
   checkpoint-fsm branch --db <path> --run <id> --from <br> --at <seq> --name <new> [--mode requeue|clean] [--inject <json>]\n  \
@@ -24,6 +25,7 @@ USAGE:\n  \
   checkpoint-fsm verify-journal --db <path> --run <id> [--format text|json]\n  \
   checkpoint-fsm migrate --db <path> [--format text|json]\n  \
   checkpoint-fsm compact --db <path> --run <id> [--branch main] [--keep-full <N>] [--as-deltas] [--format text|json]\n  \
+  checkpoint-fsm compensate --db <path> --run <id> [--branch main] [--rollback-branch <name>] [--max-attempts 3] [--include-ancestry] [--dry-run] [--format text|json]\n  \
   checkpoint-fsm kill9-drill [--dir <path>] [--format text|json]\n  \
   checkpoint-fsm bench [--steps 10000] [--append-iters 300] [--checkpoint-interval 16] [--dir <path>] [--format text|json]\n"
 }
@@ -53,6 +55,7 @@ fn main() -> ExitCode {
         "verify-journal" => cmd_verify(rest),
         "migrate" => cmd_migrate(rest),
         "compact" => cmd_compact(rest),
+        "compensate" => cmd_compensate(rest),
         "kill9-drill" => cmd_kill9_drill(rest),
         "bench" => cmd_bench(rest),
         "_drill-worker" => drill::run_drill_worker(rest),
@@ -73,6 +76,54 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
     let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
     let j = Journal::open(&db).map_err(|e| e.to_string())?;
     let run_id = format!("demo-{wf_name}-1");
+
+    if wf_name == "travel-saga" {
+        let wf = TravelBookingSagaWorkflow;
+        j.create_run(&wf, &run_id, BudgetLimit::UNLIMITED, 4, 1_700_000_000_000)
+            .map_err(|e| e.to_string())?;
+        let clock = VirtualClock::new(1_700_000_000_100);
+        let mut exec = DemoTravelExecutor {
+            journal: &j,
+            run_id: run_id.clone(),
+            branch_id: "main".into(),
+            fail_car: true,
+            now_ms: 1_700_000_000_200,
+        };
+        let mut runner = Runner::new(&j, &wf, &mut exec, &clock);
+        let summary = runner
+            .start_with_event(
+                &run_id,
+                "main",
+                &TravelEvent::StartBooking {
+                    trip_id: "trip-42".into(),
+                    flight_ref: "UA-890".into(),
+                    hotel_ref: "HTL-301".into(),
+                    car_ref: "CAR-77".into(),
+                },
+                BudgetUsage::ZERO,
+            )
+            .map_err(|e| e.to_string())?;
+        if fmt == "json" {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "run_id": run_id,
+                    "workflow": wf_name,
+                    "branch": "main",
+                    "status": summary.status,
+                    "tip_seq": summary.tip_seq,
+                    "phase": summary.final_state.phase,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Demo run '{run_id}' ({wf_name}) written to {db}: main halted at seq {} ({:?}); run 'checkpoint-fsm compensate --db {db} --run {run_id}'",
+                summary.tip_seq, summary.final_state.phase
+            );
+        }
+        return Ok(());
+    }
 
     if wf_name == "payment-saga" {
         let wf = PaymentSagaWorkflow;
@@ -337,6 +388,11 @@ fn cmd_replay(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
         )
         .unwrap(),
+        "travel-saga" => serde_json::to_value(
+            replay_branch(&j, &TravelBookingSagaWorkflow, &run_id, &br_id, None, mode)
+                .map_err(|e| e.to_string())?,
+        )
+        .unwrap(),
         other => {
             return Err(format!(
                 "unsupported built-in workflow '{other}' for CLI replay"
@@ -405,6 +461,18 @@ fn cmd_branch(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?;
             }
+            "travel-saga" => {
+                let ev: TravelEvent = serde_json::from_str(&ev_raw).map_err(|e| e.to_string())?;
+                j.append_step(
+                    &TravelBookingSagaWorkflow,
+                    &run_id,
+                    &name,
+                    &ev,
+                    BudgetUsage::ZERO,
+                    now + 1,
+                )
+                .map_err(|e| e.to_string())?;
+            }
             other => return Err(format!("unsupported workflow '{other}'")),
         }
     }
@@ -438,6 +506,8 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         }
         "payment-saga" => diff_branches(&j, &PaymentSagaWorkflow, &run_id, br_a, br_b)
             .map_err(|e| e.to_string())?,
+        "travel-saga" => diff_branches(&j, &TravelBookingSagaWorkflow, &run_id, br_a, br_b)
+            .map_err(|e| e.to_string())?,
         other => return Err(format!("unsupported workflow '{other}'")),
     };
     if fmt == "json" {
@@ -468,7 +538,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let branches = j.list_branches(&run_id).map_err(|e| e.to_string())?;
     let mut verified = Vec::new();
     let verification_mode = match run.workflow_name.as_str() {
-        "agent-fix" | "payment-saga" => "full_replay",
+        "agent-fix" | "payment-saga" | "travel-saga" => "full_replay",
         _ => "chain_only",
     };
     for b in &branches {
@@ -491,6 +561,20 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
                 let r = replay_branch(
                     &j,
                     &PaymentSagaWorkflow,
+                    &run_id,
+                    &b.branch_id,
+                    None,
+                    ReplayMode::FullAudit,
+                )
+                .map_err(|e| e.to_string())?;
+                verified.push(
+                    json!({"branch": b.branch_id, "tip_seq": r.tip_seq, "tip_hash": r.tip_hash}),
+                );
+            }
+            "travel-saga" => {
+                let r = replay_branch(
+                    &j,
+                    &TravelBookingSagaWorkflow,
                     &run_id,
                     &b.branch_id,
                     None,
@@ -592,6 +676,138 @@ fn cmd_compact(args: &[String]) -> Result<(), String> {
             report.retained_full_snapshots,
             report.bytes_before,
             report.bytes_after
+        );
+    }
+    Ok(())
+}
+
+fn cmd_compensate(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db <path>")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run <id>")?;
+    let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+    let rb_branch_opt = flag_val(args, "--rollback-branch");
+    let max_attempts: u32 = flag_val(args, "--max-attempts")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("bad --max-attempts: {e}"))?
+        .unwrap_or(3);
+    let include_ancestry = args.iter().any(|a| a == "--include-ancestry");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+    if run.workflow_name == "payment-saga" {
+        return Err("payment-saga performs reducer compensation directly; refusing external compensate to prevent double refunds".into());
+    }
+    if run.workflow_name != "travel-saga" {
+        return Err(format!(
+            "unsupported workflow '{}' for CLI compensate (supported: travel-saga)",
+            run.workflow_name
+        ));
+    }
+    let br_rec = j.get_branch(&run_id, &branch).map_err(|e| e.to_string())?;
+    if br_rec.status == BranchStatus::Completed {
+        return Err(format!("cannot roll back completed branch '{branch}'"));
+    }
+    let insp = j
+        .inspect_rollback_origins(&run_id, &branch, include_ancestry)
+        .map_err(|e| e.to_string())?;
+    if dry_run {
+        let plan = build_travel_rollback_plan(&insp, max_attempts).map_err(|e| e.to_string())?;
+        if fmt == "json" {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "run_id": run_id,
+                    "branch": branch,
+                    "dry_run": true,
+                    "plan": plan,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "compensate dry-run {run_id}:{branch} planned={} uncertain={}",
+                plan.pending_lifo.len(),
+                plan.uncertain_origins.len()
+            );
+        }
+        return Ok(());
+    }
+
+    let wf = TravelBookingSagaWorkflow;
+    let now = SystemClock.now_ms();
+    let target_branch = if br_rec.status == BranchStatus::Active {
+        j.begin_saga_rollback(&wf, &run_id, &branch, include_ancestry, now, |i| {
+            Ok(TravelEvent::BeginRollback {
+                plan: build_travel_rollback_plan(i, max_attempts)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+        branch.clone()
+    } else {
+        let rb_name = rb_branch_opt.unwrap_or_else(|| format!("{branch}-rollback"));
+        j.fork_for_rollback(
+            &wf,
+            &run_id,
+            &branch,
+            &rb_name,
+            include_ancestry,
+            now,
+            |i| {
+                Ok(TravelEvent::BeginRollback {
+                    plan: build_travel_rollback_plan(i, max_attempts)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        rb_name
+    };
+
+    let clock = VirtualClock::new(now.saturating_add(10));
+    let mut exec = DemoTravelExecutor {
+        journal: &j,
+        run_id: run_id.clone(),
+        branch_id: target_branch.clone(),
+        fail_car: false,
+        now_ms: now.saturating_add(20),
+    };
+    let mut runner = Runner::new(&j, &wf, &mut exec, &clock);
+    let summary = runner
+        .drive_branch(&run_id, &target_branch)
+        .map_err(|e| e.to_string())?;
+    let rep = replay_branch(
+        &j,
+        &wf,
+        &run_id,
+        &target_branch,
+        None,
+        ReplayMode::FullAudit,
+    )
+    .map_err(|e| e.to_string())?;
+    if fmt == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "run_id": run_id,
+                "source_branch": branch,
+                "rollback_branch": target_branch,
+                "status": summary.status,
+                "final_phase": rep.final_phase,
+                "tip_seq": rep.tip_seq,
+                "tip_hash": rep.tip_hash,
+                "completed_keys": summary.final_state.rollback.as_ref().map(|r| &r.completed_keys),
+                "reconciliation_reason": summary.final_state.reconciliation_reason,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "compensate {run_id}:{target_branch} phase={} status={} tip_seq={}",
+            rep.final_phase,
+            summary.status.as_str(),
+            rep.tip_seq
         );
     }
     Ok(())

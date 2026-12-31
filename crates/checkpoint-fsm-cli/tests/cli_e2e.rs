@@ -154,6 +154,104 @@ fn cli_demo_inspect_replay_branch_diff_and_verify_journal_e2e() {
     ]);
     let verify_after_json: Value = serde_json::from_str(&verify_after).unwrap();
     assert_eq!(verify_after_json["integrity"], Value::String("ok".into()));
+
+    // CLI travel-saga demo + dry-run + compensate + payment-saga/completed refusals.
+    let travel_db = dir.path().join("travel.sqlite");
+    let travel_s = travel_db.to_str().unwrap();
+    let t_demo = run(&[
+        "demo",
+        "--db",
+        travel_s,
+        "--workflow",
+        "travel-saga",
+        "--format",
+        "json",
+    ]);
+    let t_json: Value = serde_json::from_str(&t_demo).unwrap();
+    let t_run = t_json["run_id"].as_str().unwrap();
+    let dry = run(&[
+        "compensate",
+        "--db",
+        travel_s,
+        "--run",
+        t_run,
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    let dry_json: Value = serde_json::from_str(&dry).unwrap();
+    assert_eq!(dry_json["dry_run"], Value::Bool(true));
+    assert_eq!(
+        dry_json["plan"]["pending_lifo"].as_array().unwrap().len(),
+        2
+    );
+
+    let comp = run(&[
+        "compensate",
+        "--db",
+        travel_s,
+        "--run",
+        t_run,
+        "--format",
+        "json",
+    ]);
+    let comp_json: Value = serde_json::from_str(&comp).unwrap();
+    assert_eq!(
+        comp_json["final_phase"],
+        Value::String("Compensated".into())
+    );
+    let v_travel = run(&[
+        "verify-journal",
+        "--db",
+        travel_s,
+        "--run",
+        t_run,
+        "--format",
+        "json",
+    ]);
+    let vt_json: Value = serde_json::from_str(&v_travel).unwrap();
+    assert_eq!(vt_json["integrity"], Value::String("ok".into()));
+    assert_eq!(vt_json["all_branches_verified"], Value::Bool(true));
+
+    // Compensating an already-completed rollback branch MUST fail closed!
+    let bad_comp = Command::new(cli_bin())
+        .args([
+            "compensate",
+            "--db",
+            travel_s,
+            "--run",
+            t_run,
+            "--branch",
+            "main-rollback",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_comp.status.success());
+
+    // Compensating payment-saga MUST fail closed to prevent double refunds!
+    let pay_db = dir.path().join("pay.sqlite");
+    let pay_s = pay_db.to_str().unwrap();
+    let p_demo = run(&[
+        "demo",
+        "--db",
+        pay_s,
+        "--workflow",
+        "payment-saga",
+        "--format",
+        "json",
+    ]);
+    let p_json: Value = serde_json::from_str(&p_demo).unwrap();
+    let bad_pay = Command::new(cli_bin())
+        .args([
+            "compensate",
+            "--db",
+            pay_s,
+            "--run",
+            p_json["run_id"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_pay.status.success());
 }
 
 #[test]

@@ -1,6 +1,8 @@
 use checkpoint_fsm::{
-    BudgetUsage, EffectExecutor, EffectOutcome, PhaseEnum, StepOutput, TransitionError, Workflow,
-    declare_edges,
+    BudgetUsage, CompensationProvider, EffectExecutor, EffectOutcome,
+    IdempotentCompensationExecutor, Journal, KernelError, PhaseEnum, RollbackInspection,
+    SagaRollbackEvent, SagaRollbackState, SagaStepDecision, SiblingClaimPolicy, StepOutput,
+    TransitionError, Workflow, build_saga_rollback_state, declare_edges, step_saga_rollback,
 };
 use serde::{Deserialize, Serialize};
 
@@ -616,5 +618,506 @@ impl Workflow for PaymentSagaWorkflow {
             return Err("Compensated must release charge and inventory".into());
         }
         Ok(())
+    }
+}
+
+// ============================================================================
+// Workflow 3: Multi-Step Travel Booking Saga (forward effects + kernel LIFO rollback)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TravelPhase {
+    Init,
+    BookingFlight,
+    FlightBooked,
+    HotelBooked,
+    Confirmed,
+    Compensating,
+    Compensated,
+    NeedsReconciliation,
+}
+
+impl PhaseEnum for TravelPhase {
+    const ALL: &'static [Self] = &[
+        Self::Init,
+        Self::BookingFlight,
+        Self::FlightBooked,
+        Self::HotelBooked,
+        Self::Confirmed,
+        Self::Compensating,
+        Self::Compensated,
+        Self::NeedsReconciliation,
+    ];
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Init => "Init",
+            Self::BookingFlight => "BookingFlight",
+            Self::FlightBooked => "FlightBooked",
+            Self::HotelBooked => "HotelBooked",
+            Self::Confirmed => "Confirmed",
+            Self::Compensating => "Compensating",
+            Self::Compensated => "Compensated",
+            Self::NeedsReconciliation => "NeedsReconciliation",
+        }
+    }
+}
+
+pub struct TravelFsm;
+pub struct TInit;
+pub struct TBookingFlight;
+pub struct TFlightBooked;
+pub struct THotelBooked;
+pub struct TConfirmed;
+pub struct TCompensating;
+pub struct TCompensated;
+pub struct TNeedsReconciliation;
+
+declare_edges! {
+    fsm: TravelFsm,
+    phase_enum: TravelPhase,
+    edges: [
+        (TInit, TravelPhase::Init) -> (TBookingFlight, TravelPhase::BookingFlight),
+        (TBookingFlight, TravelPhase::BookingFlight) -> (TFlightBooked, TravelPhase::FlightBooked),
+        (TBookingFlight, TravelPhase::BookingFlight) -> (TCompensating, TravelPhase::Compensating),
+        (TBookingFlight, TravelPhase::BookingFlight) -> (TCompensated, TravelPhase::Compensated),
+        (TBookingFlight, TravelPhase::BookingFlight) -> (TNeedsReconciliation, TravelPhase::NeedsReconciliation),
+        (TFlightBooked, TravelPhase::FlightBooked) -> (THotelBooked, TravelPhase::HotelBooked),
+        (TFlightBooked, TravelPhase::FlightBooked) -> (TCompensating, TravelPhase::Compensating),
+        (TFlightBooked, TravelPhase::FlightBooked) -> (TCompensated, TravelPhase::Compensated),
+        (TFlightBooked, TravelPhase::FlightBooked) -> (TNeedsReconciliation, TravelPhase::NeedsReconciliation),
+        (THotelBooked, TravelPhase::HotelBooked) -> (TConfirmed, TravelPhase::Confirmed),
+        (THotelBooked, TravelPhase::HotelBooked) -> (TCompensating, TravelPhase::Compensating),
+        (THotelBooked, TravelPhase::HotelBooked) -> (TCompensated, TravelPhase::Compensated),
+        (THotelBooked, TravelPhase::HotelBooked) -> (TNeedsReconciliation, TravelPhase::NeedsReconciliation),
+        (TCompensating, TravelPhase::Compensating) -> (TCompensating, TravelPhase::Compensating),
+        (TCompensating, TravelPhase::Compensating) -> (TCompensated, TravelPhase::Compensated),
+        (TCompensating, TravelPhase::Compensating) -> (TNeedsReconciliation, TravelPhase::NeedsReconciliation),
+    ]
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TravelCompensation {
+    CancelFlight { trip_id: String, flight_ref: String },
+    CancelHotel { trip_id: String, hotel_ref: String },
+    CancelCar { trip_id: String, car_ref: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TravelState {
+    pub phase: TravelPhase,
+    pub trip_id: String,
+    pub flight_ref: String,
+    pub hotel_ref: String,
+    pub car_ref: String,
+    pub flight_booked: bool,
+    pub hotel_booked: bool,
+    pub car_reserved: bool,
+    pub rollback: Option<SagaRollbackState<TravelCompensation>>,
+    pub reconciliation_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TravelEvent {
+    StartBooking {
+        trip_id: String,
+        flight_ref: String,
+        hotel_ref: String,
+        car_ref: String,
+    },
+    FlightBooked {
+        confirmation: String,
+    },
+    HotelBooked {
+        confirmation: String,
+    },
+    CarReserved {
+        confirmation: String,
+    },
+    BeginRollback {
+        plan: SagaRollbackState<TravelCompensation>,
+    },
+    CompensationSucceeded {
+        compensation_key: String,
+    },
+    CompensationFailed {
+        compensation_key: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TravelEffect {
+    BookFlight {
+        trip_id: String,
+        flight_ref: String,
+    },
+    BookHotel {
+        trip_id: String,
+        hotel_ref: String,
+    },
+    ReserveCar {
+        trip_id: String,
+        car_ref: String,
+    },
+    Compensate {
+        origin_effect_key: String,
+        compensation_key: String,
+        action: TravelCompensation,
+    },
+}
+
+pub struct TravelBookingSagaWorkflow;
+
+pub fn build_travel_rollback_plan(
+    insp: &RollbackInspection,
+    max_attempts: u32,
+) -> Result<SagaRollbackState<TravelCompensation>, KernelError> {
+    build_saga_rollback_state(insp, max_attempts, |origin| {
+        let eff: TravelEffect = serde_json::from_str(&origin.effect_json)
+            .map_err(|e| KernelError::TamperDetected(e.to_string()))?;
+        let comp = match eff {
+            TravelEffect::BookFlight {
+                trip_id,
+                flight_ref,
+            } => Some(TravelCompensation::CancelFlight {
+                trip_id,
+                flight_ref,
+            }),
+            TravelEffect::BookHotel { trip_id, hotel_ref } => {
+                Some(TravelCompensation::CancelHotel { trip_id, hotel_ref })
+            }
+            TravelEffect::ReserveCar { trip_id, car_ref } => {
+                Some(TravelCompensation::CancelCar { trip_id, car_ref })
+            }
+            TravelEffect::Compensate { .. } => None,
+        };
+        Ok(comp)
+    })
+}
+
+impl Workflow for TravelBookingSagaWorkflow {
+    type Phase = TravelPhase;
+    type State = TravelState;
+    type Event = TravelEvent;
+    type Effect = TravelEffect;
+
+    fn name(&self) -> &'static str {
+        "travel-saga"
+    }
+    fn phase(state: &Self::State) -> Self::Phase {
+        state.phase
+    }
+    fn initial_state(&self) -> Self::State {
+        TravelState {
+            phase: TravelPhase::Init,
+            trip_id: String::new(),
+            flight_ref: String::new(),
+            hotel_ref: String::new(),
+            car_ref: String::new(),
+            flight_booked: false,
+            hotel_booked: false,
+            car_reserved: false,
+            rollback: None,
+            reconciliation_reason: None,
+        }
+    }
+    fn allowed_transitions() -> &'static [(Self::Phase, Self::Phase)] {
+        TravelFsm::ALLOWED_EDGES
+    }
+    fn is_terminal(phase: Self::Phase) -> bool {
+        matches!(
+            phase,
+            TravelPhase::Confirmed | TravelPhase::Compensated | TravelPhase::NeedsReconciliation
+        )
+    }
+
+    fn step(
+        &self,
+        state: &Self::State,
+        event: &Self::Event,
+    ) -> Result<StepOutput<Self::State, Self::Effect>, TransitionError> {
+        let mut next = state.clone();
+        match (state.phase, event) {
+            (
+                TravelPhase::Init,
+                TravelEvent::StartBooking {
+                    trip_id,
+                    flight_ref,
+                    hotel_ref,
+                    car_ref,
+                },
+            ) => {
+                next.phase = TravelPhase::BookingFlight;
+                next.trip_id = trip_id.clone();
+                next.flight_ref = flight_ref.clone();
+                next.hotel_ref = hotel_ref.clone();
+                next.car_ref = car_ref.clone();
+                Ok(StepOutput::new(
+                    next,
+                    vec![TravelEffect::BookFlight {
+                        trip_id: trip_id.clone(),
+                        flight_ref: flight_ref.clone(),
+                    }],
+                ))
+            }
+            (TravelPhase::BookingFlight, TravelEvent::FlightBooked { .. }) => {
+                next.phase = TravelPhase::FlightBooked;
+                next.flight_booked = true;
+                let (tid, href) = (next.trip_id.clone(), next.hotel_ref.clone());
+                Ok(StepOutput::new(
+                    next,
+                    vec![TravelEffect::BookHotel {
+                        trip_id: tid,
+                        hotel_ref: href,
+                    }],
+                ))
+            }
+            (TravelPhase::FlightBooked, TravelEvent::HotelBooked { .. }) => {
+                next.phase = TravelPhase::HotelBooked;
+                next.hotel_booked = true;
+                let (tid, cref) = (next.trip_id.clone(), next.car_ref.clone());
+                Ok(StepOutput::new(
+                    next,
+                    vec![TravelEffect::ReserveCar {
+                        trip_id: tid,
+                        car_ref: cref,
+                    }],
+                ))
+            }
+            (TravelPhase::HotelBooked, TravelEvent::CarReserved { .. }) => {
+                next.phase = TravelPhase::Confirmed;
+                next.car_reserved = true;
+                Ok(StepOutput::new(next, vec![]))
+            }
+            (
+                TravelPhase::BookingFlight | TravelPhase::FlightBooked | TravelPhase::HotelBooked,
+                TravelEvent::BeginRollback { plan },
+            ) => {
+                let mut rb = plan.clone();
+                let dec = step_saga_rollback(&mut rb, &SagaRollbackEvent::Started)?;
+                next.rollback = Some(rb);
+                apply_travel_decision(next, dec)
+            }
+            (
+                TravelPhase::Compensating,
+                TravelEvent::CompensationSucceeded { compensation_key },
+            ) => {
+                let Some(mut rb) = next.rollback.take() else {
+                    return Err(TransitionError::Rejected {
+                        phase: "Compensating".into(),
+                        reason: "missing rollback state".into(),
+                    });
+                };
+                let head_payload = rb
+                    .pending_lifo
+                    .first()
+                    .filter(|h| h.compensation_key == *compensation_key)
+                    .map(|h| h.payload.clone());
+                let dec = step_saga_rollback(
+                    &mut rb,
+                    &SagaRollbackEvent::CompensationSucceeded {
+                        compensation_key: compensation_key.clone(),
+                    },
+                )?;
+                if let Some(payload) = head_payload {
+                    match payload {
+                        TravelCompensation::CancelFlight { .. } => next.flight_booked = false,
+                        TravelCompensation::CancelHotel { .. } => next.hotel_booked = false,
+                        TravelCompensation::CancelCar { .. } => next.car_reserved = false,
+                    }
+                }
+                next.rollback = Some(rb);
+                apply_travel_decision(next, dec)
+            }
+            (
+                TravelPhase::Compensating,
+                TravelEvent::CompensationFailed {
+                    compensation_key,
+                    reason,
+                },
+            ) => {
+                let Some(mut rb) = next.rollback.take() else {
+                    return Err(TransitionError::Rejected {
+                        phase: "Compensating".into(),
+                        reason: "missing rollback state".into(),
+                    });
+                };
+                let dec = step_saga_rollback(
+                    &mut rb,
+                    &SagaRollbackEvent::CompensationFailed {
+                        compensation_key: compensation_key.clone(),
+                        reason: reason.clone(),
+                    },
+                )?;
+                next.rollback = Some(rb);
+                apply_travel_decision(next, dec)
+            }
+            (
+                TravelPhase::Compensating,
+                TravelEvent::FlightBooked { .. }
+                | TravelEvent::HotelBooked { .. }
+                | TravelEvent::CarReserved { .. },
+            ) => Ok(StepOutput::new(next, vec![])),
+            (phase, ev) => Err(TransitionError::Rejected {
+                phase: phase.as_str().into(),
+                reason: format!("invalid {ev:?} in {phase:?}"),
+            }),
+        }
+    }
+
+    fn check_invariants(&self, state: &Self::State) -> Result<(), String> {
+        if state.phase == TravelPhase::Confirmed
+            && !(state.flight_booked && state.hotel_booked && state.car_reserved)
+        {
+            return Err("Confirmed requires flight, hotel, and car booked".into());
+        }
+        if state.phase == TravelPhase::Compensated
+            && (state.flight_booked || state.hotel_booked || state.car_reserved)
+        {
+            return Err("Compensated must unwind all booked reservations".into());
+        }
+        if state.phase == TravelPhase::NeedsReconciliation && state.reconciliation_reason.is_none()
+        {
+            return Err("NeedsReconciliation requires reason".into());
+        }
+        Ok(())
+    }
+}
+
+fn apply_travel_decision(
+    mut next: TravelState,
+    dec: SagaStepDecision<TravelCompensation>,
+) -> Result<StepOutput<TravelState, TravelEffect>, TransitionError> {
+    match dec {
+        SagaStepDecision::EmitCompensation(act) => {
+            next.phase = TravelPhase::Compensating;
+            Ok(StepOutput::new(
+                next,
+                vec![TravelEffect::Compensate {
+                    origin_effect_key: act.origin_effect_key,
+                    compensation_key: act.compensation_key,
+                    action: act.payload,
+                }],
+            ))
+        }
+        SagaStepDecision::AllCompensated => {
+            next.phase = TravelPhase::Compensated;
+            Ok(StepOutput::new(next, vec![]))
+        }
+        SagaStepDecision::NeedsReconciliation { reason } => {
+            next.phase = TravelPhase::NeedsReconciliation;
+            next.reconciliation_reason = Some(reason);
+            Ok(StepOutput::new(next, vec![]))
+        }
+    }
+}
+
+pub struct DemoTravelProvider;
+impl CompensationProvider<TravelCompensation> for DemoTravelProvider {
+    fn compensate(&mut self, action: &TravelCompensation, key: &str) -> Result<String, String> {
+        Ok(format!("cancelled {action:?} ({key})"))
+    }
+}
+
+pub struct DemoTravelExecutor<'a> {
+    pub journal: &'a Journal,
+    pub run_id: String,
+    pub branch_id: String,
+    pub fail_car: bool,
+    pub now_ms: u64,
+}
+
+impl EffectExecutor<TravelBookingSagaWorkflow> for DemoTravelExecutor<'_> {
+    fn execute(
+        &mut self,
+        effect: &TravelEffect,
+        _idempotency_key: &str,
+    ) -> Result<EffectOutcome<TravelEvent>, String> {
+        match effect {
+            TravelEffect::BookFlight { flight_ref, .. } => Ok(EffectOutcome {
+                event: TravelEvent::FlightBooked {
+                    confirmation: format!("conf-{flight_ref}"),
+                },
+                usage: BudgetUsage {
+                    cost_micro_usd: 300,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    wall_clock_ms: 8,
+                },
+            }),
+            TravelEffect::BookHotel { hotel_ref, .. } => Ok(EffectOutcome {
+                event: TravelEvent::HotelBooked {
+                    confirmation: format!("conf-{hotel_ref}"),
+                },
+                usage: BudgetUsage {
+                    cost_micro_usd: 250,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    wall_clock_ms: 7,
+                },
+            }),
+            TravelEffect::ReserveCar { car_ref, .. } => {
+                if self.fail_car {
+                    Err(format!("car inventory unavailable for {car_ref}"))
+                } else {
+                    Ok(EffectOutcome {
+                        event: TravelEvent::CarReserved {
+                            confirmation: format!("conf-{car_ref}"),
+                        },
+                        usage: BudgetUsage {
+                            cost_micro_usd: 150,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            wall_clock_ms: 5,
+                        },
+                    })
+                }
+            }
+            TravelEffect::Compensate {
+                origin_effect_key,
+                compensation_key,
+                action,
+            } => {
+                let mut prov = DemoTravelProvider;
+                let mut exec = IdempotentCompensationExecutor::new(self.journal, &mut prov)
+                    .with_sibling_policy(SiblingClaimPolicy::FailClosed);
+                let tip_seq = self
+                    .journal
+                    .resolve_history(&self.run_id, &self.branch_id, None)
+                    .ok()
+                    .and_then(|h| h.last().map(|e| e.seq))
+                    .unwrap_or(0);
+                let res = exec.execute_compensation(
+                    &self.run_id,
+                    &self.branch_id,
+                    tip_seq,
+                    origin_effect_key,
+                    action,
+                    self.now_ms,
+                );
+                let ev = match res {
+                    Ok(_) => TravelEvent::CompensationSucceeded {
+                        compensation_key: compensation_key.clone(),
+                    },
+                    Err(reason) => TravelEvent::CompensationFailed {
+                        compensation_key: compensation_key.clone(),
+                        reason,
+                    },
+                };
+                Ok(EffectOutcome {
+                    event: ev,
+                    usage: BudgetUsage {
+                        cost_micro_usd: 50,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        wall_clock_ms: 4,
+                    },
+                })
+            }
+        }
     }
 }

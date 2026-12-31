@@ -15,6 +15,7 @@ const DOM_RUN_V2 = "checkpoint-fsm:v2:run";
 const DOM_MIGRATION_V2 = "checkpoint-fsm:v2:migration";
 const DOM_UPCAST_V2 = "checkpoint-fsm:v2:upcast";
 const DOM_DELTA_V2 = "checkpoint-fsm:v2:delta";
+const DOM_COMPENSATION_V2 = "checkpoint-fsm:v2:compensation";
 
 export function validateSafeInt(v: number, label = "integer"): number {
   if (typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v)) {
@@ -147,6 +148,8 @@ export const hashUpcastState = (state: unknown): string => sha256DomainHex(DOM_U
 export const hashUpcastStateRawJson = (raw: string): string => sha256DomainHex(DOM_UPCAST_V2, canonicalizeRawJson(raw));
 export const hashDelta = (delta: unknown): string => sha256DomainHex(DOM_DELTA_V2, canonicalJson(delta));
 export const hashDeltaRawJson = (raw: string): string => sha256DomainHex(DOM_DELTA_V2, canonicalizeRawJson(raw));
+export const compensationIdempotencyKey = (originEffectKey: string, compensation: unknown): string =>
+  sha256DomainHex(DOM_COMPENSATION_V2, canonicalJson({ origin_effect_key: originEffectKey, compensation }));
 
 export function hashEntry(i: EntryHashInput): string {
   validateSafeInt(i.seq, "seq");

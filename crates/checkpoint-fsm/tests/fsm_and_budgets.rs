@@ -567,6 +567,17 @@ fn rust_matches_shared_golden_canonical_and_hash_vectors() {
         dv["expected_delta_hash"].as_str().unwrap(),
         "delta_v2_vector mismatch"
     );
+
+    let cv = &doc["compensation_v2_vector"];
+    assert_eq!(
+        checkpoint_fsm::compensation_idempotency_key_value(
+            cv["origin_effect_key"].as_str().unwrap(),
+            &cv["compensation"],
+        )
+        .unwrap(),
+        cv["expected_compensation_key"].as_str().unwrap(),
+        "compensation_v2_vector mismatch"
+    );
 }
 
 proptest! {

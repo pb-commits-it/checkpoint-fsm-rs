@@ -11,6 +11,7 @@ import {
   Runner,
   VirtualClock,
   canonicalJson,
+  compensationIdempotencyKey,
   defineWorkflow,
   diffBranches,
   effectIdempotencyKey,
@@ -190,6 +191,11 @@ test("golden canonical JSON, SHA-256 hash chain, and idempotency key vectors mat
   assert.equal(hashUpcastState(uv.state), uv.expected_upcast_hash);
   const dv = vectors.delta_v2_vector;
   assert.equal(hashDelta(dv.delta_ops), dv.expected_delta_hash);
+  const cv = vectors.compensation_v2_vector;
+  assert.equal(
+    compensationIdempotencyKey(cv.origin_effect_key, cv.compensation),
+    cv.expected_compensation_key,
+  );
 });
 
 test("findRustCli honors CHECKPOINT_FSM_BIN and custom CARGO_TARGET_DIR", () => {

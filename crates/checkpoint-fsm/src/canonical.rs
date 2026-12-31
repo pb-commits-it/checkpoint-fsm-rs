@@ -1,8 +1,9 @@
 use crate::budget::{BudgetLimit, BudgetSpent};
-use crate::error::CanonicalError;
+use crate::error::CanonicalError as CE;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 pub const MAX_JSON_DEPTH: usize = 64;
@@ -14,24 +15,24 @@ const DOM_STATE: &str = "checkpoint-fsm:v1:state";
 const DOM_EFFECTS: &str = "checkpoint-fsm:v1:effects";
 const DOM_RUN_V1: &str = "checkpoint-fsm:v1:run";
 const DOM_RUN_V2: &str = "checkpoint-fsm:v2:run";
-const DOM_MIGRATION_V2: &str = "checkpoint-fsm:v2:migration";
-const DOM_UPCAST_V2: &str = "checkpoint-fsm:v2:upcast";
+const DOM_MIG_V2: &str = "checkpoint-fsm:v2:migration";
+const DOM_UP_V2: &str = "checkpoint-fsm:v2:upcast";
 const DOM_DELTA_V2: &str = "checkpoint-fsm:v2:delta";
+const DOM_COMP_V2: &str = "checkpoint-fsm:v2:compensation";
 
-type CRes<T> = Result<T, CanonicalError>;
+type CRes<T> = Result<T, CE>;
 
 pub(crate) fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
-
 pub fn validate_safe_u64(v: u64) -> CRes<u64> {
     if v > MAX_SAFE_INT {
-        return Err(CanonicalError::IntegerOutOfRange(v.to_string()));
+        return Err(CE::IntegerOutOfRange(v.to_string()));
     }
     Ok(v)
 }
-fn se(e: impl std::fmt::Display) -> CanonicalError {
-    CanonicalError::Serde(e.to_string())
+fn se(e: impl std::fmt::Display) -> CE {
+    CE::Serde(e.to_string())
 }
 fn check_int_tokens(raw: &str) -> CRes<()> {
     let (b, mut i) = (raw.as_bytes(), 0);
@@ -51,7 +52,7 @@ fn check_int_tokens(raw: &str) -> CRes<()> {
                     i += 1;
                 }
                 if raw[s..i].contains(['.', 'e', 'E']) {
-                    return Err(CanonicalError::UnsupportedFloat(raw[s..i].into()));
+                    return Err(CE::UnsupportedFloat(raw[s..i].into()));
                 }
             }
             _ => i += 1,
@@ -64,7 +65,7 @@ pub fn canonical_json_string<T: Serialize + ?Sized>(v: &T) -> CRes<String> {
 }
 pub fn canonicalize_raw_json(raw: &str) -> CRes<String> {
     if raw.len() > MAX_PAYLOAD_BYTES {
-        return Err(CanonicalError::PayloadTooLarge(raw.len()));
+        return Err(CE::PayloadTooLarge(raw.len()));
     }
     check_int_tokens(raw)?;
     canonical_json_value(&serde_json::from_str(raw).map_err(se)?)
@@ -77,26 +78,25 @@ pub fn canonical_json_value(value: &Value) -> CRes<String> {
 
 fn write_canonical(val: &Value, depth: usize, out: &mut String) -> CRes<()> {
     if depth > MAX_JSON_DEPTH {
-        return Err(CanonicalError::MaxDepthExceeded(depth));
+        return Err(CE::MaxDepthExceeded(depth));
     }
     match val {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => {
             if let Some(u) = n.as_u64() {
-                out.push_str(&validate_safe_u64(u)?.to_string());
+                let _ = write!(out, "{}", validate_safe_u64(u)?);
             } else if let Some(i) = n.as_i64() {
                 validate_safe_u64(i.unsigned_abs())?;
-                out.push_str(&i.to_string());
+                let _ = write!(out, "{i}");
             } else if let Some(f) = n.as_f64()
                 && f.is_finite()
                 && f.fract() == 0.0
                 && f.abs() <= MAX_SAFE_INT as f64
             {
-                let v = if f == 0.0 { 0 } else { f as i64 };
-                out.push_str(&v.to_string());
+                let _ = write!(out, "{}", if f == 0.0 { 0 } else { f as i64 });
             } else {
-                return Err(CanonicalError::UnsupportedFloat(n.to_string()));
+                return Err(CE::UnsupportedFloat(n.to_string()));
             }
         }
         Value::String(s) => write_escaped(s, out),
@@ -122,13 +122,12 @@ fn write_canonical(val: &Value, depth: usize, out: &mut String) -> CRes<()> {
         }
     }
     if out.len() > MAX_PAYLOAD_BYTES {
-        return Err(CanonicalError::PayloadTooLarge(out.len()));
+        return Err(CE::PayloadTooLarge(out.len()));
     }
     Ok(())
 }
 
 fn write_escaped(s: &str, out: &mut String) {
-    use std::fmt::Write as _;
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -155,23 +154,37 @@ pub fn sha256_domain_hex(domain: &str, payload: &str) -> String {
     h.update(payload.as_bytes());
     let mut out = String::with_capacity(64);
     for b in h.finalize() {
-        use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
     out
 }
 
-pub fn hash_state<T: Serialize + ?Sized>(s: &T) -> CRes<String> {
-    Ok(sha256_domain_hex(DOM_STATE, &canonical_json_string(s)?))
+fn h_val(d: &str, v: &Value) -> CRes<String> {
+    Ok(sha256_domain_hex(d, &canonical_json_value(v)?))
 }
-pub fn hash_state_raw_json(raw: &str) -> CRes<String> {
-    Ok(sha256_domain_hex(DOM_STATE, &canonicalize_raw_json(raw)?))
+fn h_ser<T: Serialize + ?Sized>(d: &str, v: &T) -> CRes<String> {
+    Ok(sha256_domain_hex(d, &canonical_json_string(v)?))
+}
+fn h_raw(d: &str, raw: &str) -> CRes<String> {
+    Ok(sha256_domain_hex(d, &canonicalize_raw_json(raw)?))
+}
+
+macro_rules! dom_hash_fns {
+    ($( $fs:ident, $fr:ident => $d:ident );+ $(;)?) => { $(
+        pub fn $fs<T: Serialize + ?Sized>(v: &T) -> CRes<String> { h_ser($d, v) }
+        pub fn $fr(raw: &str) -> CRes<String> { h_raw($d, raw) }
+    )+ };
+}
+dom_hash_fns! {
+    hash_state, hash_state_raw_json => DOM_STATE;
+    hash_upcast_state, hash_upcast_state_raw_json => DOM_UP_V2;
+    hash_delta, hash_delta_raw_json => DOM_DELTA_V2;
 }
 pub fn hash_effects<T: Serialize>(e: &[T]) -> CRes<String> {
-    Ok(sha256_domain_hex(DOM_EFFECTS, &canonical_json_string(e)?))
+    h_ser(DOM_EFFECTS, e)
 }
 pub fn hash_effects_raw_json(raw: &str) -> CRes<String> {
-    Ok(sha256_domain_hex(DOM_EFFECTS, &canonicalize_raw_json(raw)?))
+    h_raw(DOM_EFFECTS, raw)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,125 +200,77 @@ pub struct EntryHashInput<'a> {
     pub budget_spent: &'a BudgetSpent,
 }
 
-pub fn hash_run_header(run_id: &str, wf: &str, limit: &BudgetLimit, interval: u64) -> CRes<String> {
-    hash_run_header_versioned(run_id, wf, limit, interval, 1)
+pub fn hash_run_header(r: &str, wf: &str, lim: &BudgetLimit, ci: u64) -> CRes<String> {
+    hash_run_header_versioned(r, wf, lim, ci, 1)
 }
-
 pub fn hash_run_header_versioned(
-    run_id: &str,
-    wf: &str,
-    limit: &BudgetLimit,
-    interval: u64,
-    state_schema_version: u32,
+    r: &str,
+    w: &str,
+    l: &BudgetLimit,
+    ci: u64,
+    sv: u32,
 ) -> CRes<String> {
-    if interval == 0 {
-        return Err(CanonicalError::IntegerOutOfRange("0".into()));
+    if ci == 0 || sv == 0 {
+        return Err(CE::IntegerOutOfRange("0".into()));
     }
-    if state_schema_version == 0 {
-        return Err(CanonicalError::IntegerOutOfRange("0".into()));
-    }
-    validate_safe_u64(interval)?;
-    limit.validate()?;
-    if state_schema_version == 1 {
-        let v = json!({"run_id":run_id,"workflow_name":wf,"budget_limit":limit,"checkpoint_interval":interval});
-        Ok(sha256_domain_hex(DOM_RUN_V1, &canonical_json_value(&v)?))
+    validate_safe_u64(ci)?;
+    l.validate()?;
+    if sv == 1 {
+        let j = json!({"run_id":r,"workflow_name":w,"budget_limit":l,"checkpoint_interval":ci});
+        h_val(DOM_RUN_V1, &j)
     } else {
-        let v = json!({"run_id":run_id,"workflow_name":wf,"budget_limit":limit,"checkpoint_interval":interval,"state_schema_version":state_schema_version});
-        Ok(sha256_domain_hex(DOM_RUN_V2, &canonical_json_value(&v)?))
+        let j = json!({"run_id":r,"workflow_name":w,"budget_limit":l,"checkpoint_interval":ci,"state_schema_version":sv});
+        h_val(DOM_RUN_V2, &j)
     }
 }
-
 pub fn hash_migration_digest(tips: &[(String, String, u64, String)]) -> CRes<String> {
     let mut rows: Vec<(&str, &str, u64, &str)> = Vec::with_capacity(tips.len());
-    for (run_id, branch_id, tip_seq, tip_hash) in tips {
-        validate_safe_u64(*tip_seq)?;
-        rows.push((
-            run_id.as_str(),
-            branch_id.as_str(),
-            *tip_seq,
-            tip_hash.as_str(),
-        ));
+    for (r, b, s, h) in tips {
+        validate_safe_u64(*s)?;
+        rows.push((r, b, *s, h));
     }
     rows.sort_by(|a, b| {
-        cmp_utf16(a.0, b.0)
-            .then_with(|| cmp_utf16(a.1, b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| cmp_utf16(a.3, b.3))
+        let k = cmp_utf16(a.0, b.0).then_with(|| cmp_utf16(a.1, b.1));
+        k.then(a.2.cmp(&b.2)).then_with(|| cmp_utf16(a.3, b.3))
     });
-    let payload: Vec<Value> = rows
+    let arr: Vec<Value> = rows
         .into_iter()
         .map(|(r, b, s, h)| json!([r, b, s, h]))
         .collect();
-    Ok(sha256_domain_hex(
-        DOM_MIGRATION_V2,
-        &canonical_json_value(&Value::Array(payload))?,
-    ))
+    h_val(DOM_MIG_V2, &Value::Array(arr))
 }
-
-pub fn hash_upcast_state<T: Serialize + ?Sized>(s: &T) -> CRes<String> {
-    Ok(sha256_domain_hex(DOM_UPCAST_V2, &canonical_json_string(s)?))
-}
-
-pub fn hash_upcast_state_raw_json(raw: &str) -> CRes<String> {
-    Ok(sha256_domain_hex(
-        DOM_UPCAST_V2,
-        &canonicalize_raw_json(raw)?,
-    ))
-}
-
-pub fn hash_delta<T: Serialize + ?Sized>(delta: &T) -> CRes<String> {
-    Ok(sha256_domain_hex(
-        DOM_DELTA_V2,
-        &canonical_json_string(delta)?,
-    ))
-}
-
-pub fn hash_delta_raw_json(raw: &str) -> CRes<String> {
-    Ok(sha256_domain_hex(
-        DOM_DELTA_V2,
-        &canonicalize_raw_json(raw)?,
-    ))
-}
-
 pub fn hash_entry(i: &EntryHashInput<'_>) -> CRes<String> {
     validate_safe_u64(i.seq)?;
     i.budget_spent.validate()?;
     if i.event_json.len() > MAX_PAYLOAD_BYTES {
-        return Err(CanonicalError::PayloadTooLarge(i.event_json.len()));
+        return Err(CE::PayloadTooLarge(i.event_json.len()));
     }
     check_int_tokens(i.event_json)?;
     let ev: Value = serde_json::from_str(i.event_json).map_err(se)?;
     let (r, b, s, p, ph) = (i.run_id, i.branch_id, i.seq, i.prev_hash, i.phase);
     let (sh, eh, bs) = (i.state_hash, i.effects_hash, i.budget_spent);
-    let v = json!({"run_id":r,"branch_id":b,"seq":s,"prev_hash":p,"phase":ph,"event":ev,"state_hash":sh,"effects_hash":eh,"budget_spent":bs});
-    Ok(sha256_domain_hex(
-        "checkpoint-fsm:v1:entry",
-        &canonical_json_value(&v)?,
-    ))
+    let j = json!({"run_id":r,"branch_id":b,"seq":s,"prev_hash":p,"phase":ph,"event":ev,"state_hash":sh,"effects_hash":eh,"budget_spent":bs});
+    h_val("checkpoint-fsm:v1:entry", &j)
 }
-
 pub fn effect_idempotency_key<E: Serialize>(
     r: &str,
     b: &str,
-    seq: u64,
-    idx: u64,
-    eff: &E,
+    s: u64,
+    i: u64,
+    e: &E,
 ) -> CRes<String> {
-    effect_idempotency_key_value(r, b, seq, idx, &serde_json::to_value(eff).map_err(se)?)
+    effect_idempotency_key_value(r, b, s, i, &serde_json::to_value(e).map_err(se)?)
 }
-
-pub fn effect_idempotency_key_value(
-    r: &str,
-    b: &str,
-    seq: u64,
-    idx: u64,
-    eff: &Value,
-) -> CRes<String> {
-    validate_safe_u64(seq)?;
-    validate_safe_u64(idx)?;
-    let v = json!({"run_id":r,"branch_id":b,"seq":seq,"effect_index":idx,"effect":eff});
-    Ok(sha256_domain_hex(
-        "checkpoint-fsm:v1:effect",
-        &canonical_json_value(&v)?,
-    ))
+pub fn effect_idempotency_key_value(r: &str, b: &str, s: u64, i: u64, e: &Value) -> CRes<String> {
+    validate_safe_u64(s)?;
+    validate_safe_u64(i)?;
+    let j = json!({"run_id":r,"branch_id":b,"seq":s,"effect_index":i,"effect":e});
+    h_val("checkpoint-fsm:v1:effect", &j)
+}
+pub fn compensation_idempotency_key<C: Serialize>(ok: &str, comp: &C) -> CRes<String> {
+    compensation_idempotency_key_value(ok, &serde_json::to_value(comp).map_err(se)?)
+}
+pub fn compensation_idempotency_key_value(ok: &str, comp: &Value) -> CRes<String> {
+    let j = json!({"origin_effect_key":ok,"compensation":comp});
+    h_val(DOM_COMP_V2, &j)
 }

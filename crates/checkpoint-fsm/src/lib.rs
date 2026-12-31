@@ -41,6 +41,7 @@ pub mod journal;
 pub mod migration;
 pub mod replay;
 pub mod runner;
+pub mod saga;
 
 pub use budget::*;
 pub use canonical::*;
@@ -51,3 +52,4 @@ pub use journal::*;
 pub use migration::*;
 pub use replay::*;
 pub use runner::*;
+pub use saga::*;
