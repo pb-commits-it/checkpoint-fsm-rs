@@ -307,6 +307,63 @@ fn cli_demo_inspect_replay_branch_diff_and_verify_journal_e2e() {
         .output()
         .unwrap();
     assert!(!bad_pay.status.success());
+
+    // CLI verify-journal --deep & --max-copy-bytes + 0-byte-main/non-empty-WAL preservation!
+    let deep_out = run(&[
+        "verify-journal",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "--deep",
+        "--format",
+        "json",
+    ]);
+    let deep_json: Value = serde_json::from_str(&deep_out).unwrap();
+    assert_eq!(deep_json["integrity"], Value::String("ok".into()));
+    assert_eq!(deep_json["deep"], Value::Bool(true));
+    assert_eq!(deep_json["health"]["integrity_ok"], Value::Bool(true));
+    assert_eq!(deep_json["health"]["foreign_keys_ok"], Value::Bool(true));
+
+    // --max-copy-bytes cap enforced cleanly on CLI.
+    let cap_fail = Command::new(cli_bin())
+        .args([
+            "verify-journal",
+            "--db",
+            db_s,
+            "--run",
+            run_id,
+            "--max-copy-bytes",
+            "512",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cap_fail.status.success());
+
+    // Zero-mutation check on CLI verify-journal [--deep] for 0-byte main + intact non-empty WAL.
+    let dmg_db = dir.path().join("cli_damaged.sqlite");
+    let dmg_wal = dir.path().join("cli_damaged.sqlite-wal");
+    let dmg_shm = dir.path().join("cli_damaged.sqlite-shm");
+    std::fs::write(&dmg_db, b"").unwrap();
+    let wal_bytes = [0x37u8, 0x7f, 0x06, 0x82, 0, 0, 0, 1].repeat(600);
+    std::fs::write(&dmg_wal, &wal_bytes).unwrap();
+    let dmg_out = Command::new(cli_bin())
+        .args([
+            "verify-journal",
+            "--db",
+            dmg_db.to_str().unwrap(),
+            "--deep",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!dmg_out.status.success());
+    assert_eq!(std::fs::read(&dmg_db).unwrap().len(), 0);
+    assert_eq!(std::fs::read(&dmg_wal).unwrap(), wal_bytes);
+    assert!(!dmg_shm.exists());
 }
 
 #[test]

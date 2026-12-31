@@ -3,9 +3,10 @@ mod drill;
 mod workflows;
 
 use checkpoint_fsm::{
-    BranchStatus, BudgetLimit, BudgetUsage, Clock, CompactionPolicy, ForkMode, Journal, ReplayMode,
-    Runner, SystemClock, VirtualClock, VizFormat, diff_branches, diff_transition_traces,
-    export_run_dag, export_workflow_graph, render_trace_diff, replay_branch,
+    BranchStatus, BudgetLimit, BudgetUsage, Clock, CompactionPolicy,
+    DEFAULT_MAX_INSPECT_COPY_BYTES, ForkMode, Journal, ReplayMode, Runner, SystemClock,
+    VirtualClock, VizFormat, diff_branches, diff_transition_traces, export_run_dag,
+    export_workflow_graph, render_trace_diff, replay_branch,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ USAGE:\n  \
   checkpoint-fsm trace-diff --db <path> --run <id> <branch_a> <branch_b> [--format text|json|dot|mermaid]\n  \
   checkpoint-fsm viz --db <path> --run <id> [--format dot|mermaid|json]\n  \
   checkpoint-fsm viz --workflow-graph agent-fix|payment-saga|travel-saga [--format dot|mermaid|json]\n  \
-  checkpoint-fsm verify-journal --db <path> --run <id> [--format text|json]\n  \
+  checkpoint-fsm verify-journal --db <path> [--run <id>] [--deep] [--max-copy-bytes <N>] [--format text|json]\n  \
   checkpoint-fsm migrate --db <path> [--format text|json]\n  \
   checkpoint-fsm compact --db <path> --run <id> [--branch main] [--keep-full <N>] [--as-deltas] [--format text|json]\n  \
   checkpoint-fsm compensate --db <path> --run <id> [--branch main] [--rollback-branch <name>] [--max-attempts 3] [--include-ancestry] [--dry-run] [--format text|json]\n  \
@@ -244,7 +245,7 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
                 serde_json::to_string_pretty(
                     &json!({"run_id": run_id, "workflow": wf_name, "diff": diff})
                 )
-                .unwrap()
+                .map_err(|e| e.to_string())?
             );
         } else {
             println!(
@@ -308,7 +309,7 @@ fn cmd_demo(args: &[String]) -> Result<(), String> {
             serde_json::to_string_pretty(
                 &json!({"run_id": run_id, "workflow": wf_name, "diff": diff})
             )
-            .unwrap()
+            .map_err(|e| e.to_string())?
         );
     } else {
         println!(
@@ -348,7 +349,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
             serde_json::to_string_pretty(&json!({
                 "run": run, "branch": branch, "entries": history, "effects": effects
             }))
-            .unwrap()
+            .map_err(|e| e.to_string())?
         );
     } else {
         println!(
@@ -359,12 +360,10 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
             branch.status.as_str()
         );
         for e in &history {
+            let short = e.entry_hash.get(..12).unwrap_or(&e.entry_hash);
             println!(
-                "  seq {:>3} | {:<18} | cost {:>7} uUSD | hash {}..",
-                e.seq,
-                e.phase,
-                e.budget_spent.cost_micro_usd,
-                &e.entry_hash[..12]
+                "  seq {:>3} | {:<18} | cost {:>7} uUSD | hash {short}..",
+                e.seq, e.phase, e.budget_spent.cost_micro_usd
             );
         }
     }
@@ -388,17 +387,17 @@ fn cmd_replay(args: &[String]) -> Result<(), String> {
             replay_branch(&j, &AgentFixWorkflow, &run_id, &br_id, None, mode)
                 .map_err(|e| e.to_string())?,
         )
-        .unwrap(),
+        .map_err(|e| e.to_string())?,
         "payment-saga" => serde_json::to_value(
             replay_branch(&j, &PaymentSagaWorkflow, &run_id, &br_id, None, mode)
                 .map_err(|e| e.to_string())?,
         )
-        .unwrap(),
+        .map_err(|e| e.to_string())?,
         "travel-saga" => serde_json::to_value(
             replay_branch(&j, &TravelBookingSagaWorkflow, &run_id, &br_id, None, mode)
                 .map_err(|e| e.to_string())?,
         )
-        .unwrap(),
+        .map_err(|e| e.to_string())?,
         other => {
             return Err(format!(
                 "unsupported built-in workflow '{other}' for CLI replay"
@@ -406,7 +405,10 @@ fn cmd_replay(args: &[String]) -> Result<(), String> {
         }
     };
     if fmt == "json" {
-        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
             "Replay OK: {}:{} tip={} phase={} steps_replayed={} tip_hash={}",
@@ -482,7 +484,10 @@ fn cmd_branch(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unsupported workflow '{other}'")),
         }
     }
-    println!("{}", serde_json::to_string_pretty(&br).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&br).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -517,7 +522,10 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         other => return Err(format!("unsupported workflow '{other}'")),
     };
     if fmt == "json" {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
             "Diff {br_a} vs {br_b} (run {run_id}): LCA={}@{} first_div={:?} delta_cost={}uUSD delta_steps={}",
@@ -647,88 +655,145 @@ fn cmd_viz(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let db = flag_val(args, "--db").ok_or("missing --db")?;
-    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
-    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
-    let j = Journal::open(&db).map_err(|e| e.to_string())?;
-    j.verify_integrity().map_err(|e| e.to_string())?;
-    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
-    let branches = j.list_branches(&run_id).map_err(|e| e.to_string())?;
+fn verify_run_branches(j: &Journal, run_id: &str) -> Result<(&'static str, Vec<Value>), String> {
+    let run = j.get_run(run_id).map_err(|e| e.to_string())?;
+    let branches = j.list_branches(run_id).map_err(|e| e.to_string())?;
     let mut verified = Vec::new();
-    let verification_mode = match run.workflow_name.as_str() {
+    let mode = match run.workflow_name.as_str() {
         "agent-fix" | "payment-saga" | "travel-saga" => "full_replay",
         _ => "chain_only",
     };
     for b in &branches {
-        match run.workflow_name.as_str() {
+        let (tip_seq, tip_hash) = match run.workflow_name.as_str() {
             "agent-fix" => {
                 let r = replay_branch(
-                    &j,
+                    j,
                     &AgentFixWorkflow,
-                    &run_id,
+                    run_id,
                     &b.branch_id,
                     None,
                     ReplayMode::FullAudit,
                 )
                 .map_err(|e| e.to_string())?;
-                verified.push(
-                    json!({"branch": b.branch_id, "tip_seq": r.tip_seq, "tip_hash": r.tip_hash}),
-                );
+                (r.tip_seq, r.tip_hash)
             }
             "payment-saga" => {
                 let r = replay_branch(
-                    &j,
+                    j,
                     &PaymentSagaWorkflow,
-                    &run_id,
+                    run_id,
                     &b.branch_id,
                     None,
                     ReplayMode::FullAudit,
                 )
                 .map_err(|e| e.to_string())?;
-                verified.push(
-                    json!({"branch": b.branch_id, "tip_seq": r.tip_seq, "tip_hash": r.tip_hash}),
-                );
+                (r.tip_seq, r.tip_hash)
             }
             "travel-saga" => {
                 let r = replay_branch(
-                    &j,
+                    j,
                     &TravelBookingSagaWorkflow,
-                    &run_id,
+                    run_id,
                     &b.branch_id,
                     None,
                     ReplayMode::FullAudit,
                 )
                 .map_err(|e| e.to_string())?;
-                verified.push(
-                    json!({"branch": b.branch_id, "tip_seq": r.tip_seq, "tip_hash": r.tip_hash}),
-                );
+                (r.tip_seq, r.tip_hash)
             }
             _ => {
                 let h = j
-                    .resolve_history(&run_id, &b.branch_id, None)
+                    .resolve_history(run_id, &b.branch_id, None)
                     .map_err(|e| e.to_string())?;
-                let tip = h.last().unwrap();
-                verified.push(
-                    json!({"branch": b.branch_id, "tip_seq": tip.seq, "tip_hash": tip.entry_hash}),
-                );
+                let tip = h.last().ok_or("empty branch history")?;
+                (tip.seq, tip.entry_hash.clone())
+            }
+        };
+        verified.push(json!({"branch": b.branch_id, "tip_seq": tip_seq, "tip_hash": tip_hash}));
+    }
+    Ok((mode, verified))
+}
+
+fn cmd_verify(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_opt = flag_val(args, "--run");
+    let deep = args.iter().any(|a| a == "--deep");
+    let max_copy_bytes: u64 = flag_val(args, "--max-copy-bytes")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("bad --max-copy-bytes: {e}"))?
+        .unwrap_or(DEFAULT_MAX_INSPECT_COPY_BYTES);
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+
+    let health = Journal::inspect_storage_health_with_limit(&db, max_copy_bytes);
+    if !health.is_healthy() {
+        if fmt == "json" {
+            let out = json!({
+                "run_id": run_opt,
+                "integrity": "failed",
+                "deep": deep,
+                "all_branches_verified": false,
+                "health": health,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        }
+        return Err(format!(
+            "storage health check failed: {}",
+            health.failures.join("; ")
+        ));
+    }
+
+    let snap = Journal::open_snapshot_copy(&db, max_copy_bytes).map_err(|e| e.to_string())?;
+    let j = snap.journal();
+    let (run_id_out, verification_mode, all_verified, verified) = if let Some(run_id) = run_opt {
+        let (mode, brs) = verify_run_branches(j, &run_id)?;
+        if deep {
+            for r in j.list_runs().map_err(|e| e.to_string())? {
+                if r.run_id != run_id {
+                    let _ = verify_run_branches(j, &r.run_id)?;
+                }
             }
         }
-    }
+        (run_id, mode, mode == "full_replay", brs)
+    } else {
+        let mut all_brs = Vec::new();
+        let mut all_full = true;
+        for r in j.list_runs().map_err(|e| e.to_string())? {
+            let (m, brs) = verify_run_branches(j, &r.run_id)?;
+            all_full &= m == "full_replay";
+            all_brs.extend(brs);
+        }
+        let m = if all_full {
+            "full_replay"
+        } else {
+            "chain_only"
+        };
+        ("*".into(), m, all_full, all_brs)
+    };
+
     let out = json!({
-        "run_id": run_id,
+        "run_id": run_id_out,
         "integrity": "ok",
+        "deep": deep,
         "verification_mode": verification_mode,
-        "all_branches_verified": verification_mode == "full_replay",
+        "all_branches_verified": all_verified,
         "branches": verified,
+        "health": health,
     });
     if fmt == "json" {
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
-            "verify-journal OK: {} ({} branches verified, PRAGMA integrity_check=ok)",
-            run_id,
-            branches.len()
+            "verify-journal OK: {} ({} branches verified, deep={}, PRAGMA integrity_check=ok, foreign_key_check=ok)",
+            run_id_out,
+            verified.len(),
+            deep
         );
     }
     Ok(())
@@ -955,12 +1020,16 @@ fn cmd_kill9_drill(args: &[String]) -> Result<(), String> {
     }
     let report = res?;
     if fmt == "json" {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-    } else {
         println!(
-            "Kill-9 Recovery Drill (ref state_hash={}..)",
-            &report.reference_state_hash[..16]
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
+    } else {
+        let short = report
+            .reference_state_hash
+            .get(..16)
+            .unwrap_or(&report.reference_state_hash);
+        println!("Kill-9 Recovery Drill (ref state_hash={short}..)");
         for s in &report.scenarios {
             println!(
                 "  [{}] {:<38} sig={:?} status={:<16} dup_fx={} verified={}",
@@ -999,7 +1068,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
     let report = bench::run_bench(steps, append_iters, interval, dir.as_deref())?;
     if fmt == "json" {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
             "checkpoint-fsm bench (steps={}, platform={}, GPU={})\n  WAL append (FULL):   {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  WAL append (NORMAL): {:.1} commits/s (med {:.3} ms, p95 {:.3} ms)\n  100-step run:        {:.2} ms (FULL) | {:.2} ms (NORMAL)\n  Full audit replay:   {:.2} ms ({:.0} steps/s)\n  Snapshot resume:     {:.3} ms ({} tail steps)\n  O(1) branch fork:    {:.3} ms | LCA branch diff: {:.3} ms\n  Binary size:         {} bytes | Peak RSS: {:?} KiB",
