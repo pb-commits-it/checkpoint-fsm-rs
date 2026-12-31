@@ -4,7 +4,8 @@ mod workflows;
 
 use checkpoint_fsm::{
     BranchStatus, BudgetLimit, BudgetUsage, Clock, CompactionPolicy, ForkMode, Journal, ReplayMode,
-    Runner, SystemClock, VirtualClock, diff_branches, replay_branch,
+    Runner, SystemClock, VirtualClock, VizFormat, diff_branches, diff_transition_traces,
+    export_run_dag, export_workflow_graph, render_trace_diff, replay_branch,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -22,6 +23,9 @@ USAGE:\n  \
   checkpoint-fsm replay --db <path> --run <id> [--branch main] [--mode full|snapshot] [--format text|json]\n  \
   checkpoint-fsm branch --db <path> --run <id> --from <br> --at <seq> --name <new> [--mode requeue|clean] [--inject <json>]\n  \
   checkpoint-fsm diff --db <path> --run <id> <branch_a> <branch_b> [--format text|json]\n  \
+  checkpoint-fsm trace-diff --db <path> --run <id> <branch_a> <branch_b> [--format text|json|dot|mermaid]\n  \
+  checkpoint-fsm viz --db <path> --run <id> [--format dot|mermaid|json]\n  \
+  checkpoint-fsm viz --workflow-graph agent-fix|payment-saga|travel-saga [--format dot|mermaid|json]\n  \
   checkpoint-fsm verify-journal --db <path> --run <id> [--format text|json]\n  \
   checkpoint-fsm migrate --db <path> [--format text|json]\n  \
   checkpoint-fsm compact --db <path> --run <id> [--branch main] [--keep-full <N>] [--as-deltas] [--format text|json]\n  \
@@ -52,6 +56,8 @@ fn main() -> ExitCode {
         "replay" => cmd_replay(rest),
         "branch" => cmd_branch(rest),
         "diff" => cmd_diff(rest),
+        "trace-diff" => cmd_trace_diff(rest),
+        "viz" => cmd_viz(rest),
         "verify-journal" => cmd_verify(rest),
         "migrate" => cmd_migrate(rest),
         "compact" => cmd_compact(rest),
@@ -524,6 +530,119 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
         for d in &report.tip_state_diffs {
             println!("  {} : {:?} -> {:?}", d.path, d.left, d.right);
         }
+    }
+    Ok(())
+}
+
+fn parse_viz_format(raw: &str) -> Result<VizFormat, String> {
+    match raw {
+        "dot" => Ok(VizFormat::Dot),
+        "mermaid" => Ok(VizFormat::Mermaid),
+        "json" => Ok(VizFormat::Json),
+        other => Err(format!(
+            "unsupported viz format '{other}' (expected dot|mermaid|json)"
+        )),
+    }
+}
+
+fn cmd_trace_diff(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run")?;
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 2;
+        } else {
+            pos.push(args[i].as_str());
+            i += 1;
+        }
+    }
+    if pos.len() < 2 {
+        return Err("trace-diff requires <branch_a> <branch_b>".into());
+    }
+    let (br_a, br_b) = (pos[0], pos[1]);
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let run = j.get_run(&run_id).map_err(|e| e.to_string())?;
+    let diff = match run.workflow_name.as_str() {
+        "agent-fix" => diff_transition_traces(&j, &AgentFixWorkflow, &run_id, br_a, br_b)
+            .map_err(|e| e.to_string())?,
+        "payment-saga" => diff_transition_traces(&j, &PaymentSagaWorkflow, &run_id, br_a, br_b)
+            .map_err(|e| e.to_string())?,
+        "travel-saga" => {
+            diff_transition_traces(&j, &TravelBookingSagaWorkflow, &run_id, br_a, br_b)
+                .map_err(|e| e.to_string())?
+        }
+        other => return Err(format!("unsupported workflow '{other}'")),
+    };
+    match fmt.as_str() {
+        "text" => {
+            println!(
+                "Trace diff {br_a} vs {br_b} (run {run_id}): LCA={}@{} first_div={:?} rows={} delta_cost={}uUSD delta_steps={}",
+                diff.lca_branch,
+                diff.lca_seq,
+                diff.first_divergence_seq,
+                diff.rows.len(),
+                diff.budget_delta_b_minus_a.cost_micro_usd,
+                diff.budget_delta_b_minus_a.steps
+            );
+            for row in &diff.rows {
+                let pa = row.step_a.as_ref().map_or("-", |s| s.phase.as_str());
+                let pb = row.step_b.as_ref().map_or("-", |s| s.phase.as_str());
+                println!("  seq {:>3} | {:?} | {} | {}", row.seq, row.kind, pa, pb);
+            }
+        }
+        "json" => {
+            println!(
+                "{}",
+                render_trace_diff(&diff, VizFormat::Json).map_err(|e| e.to_string())?
+            );
+        }
+        "dot" => {
+            print!(
+                "{}",
+                render_trace_diff(&diff, VizFormat::Dot).map_err(|e| e.to_string())?
+            );
+        }
+        "mermaid" => {
+            print!(
+                "{}",
+                render_trace_diff(&diff, VizFormat::Mermaid).map_err(|e| e.to_string())?
+            );
+        }
+        other => {
+            return Err(format!(
+                "unsupported format '{other}' (expected text|json|dot|mermaid)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_viz(args: &[String]) -> Result<(), String> {
+    let fmt = parse_viz_format(&flag_val(args, "--format").unwrap_or_else(|| "dot".into()))?;
+    if let Some(wf_name) = flag_val(args, "--workflow-graph") {
+        let out = match wf_name.as_str() {
+            "agent-fix" => export_workflow_graph(&AgentFixWorkflow, fmt),
+            "payment-saga" => export_workflow_graph(&PaymentSagaWorkflow, fmt),
+            "travel-saga" => export_workflow_graph(&TravelBookingSagaWorkflow, fmt),
+            other => return Err(format!("unsupported workflow graph '{other}'")),
+        }
+        .map_err(|e| e.to_string())?;
+        print!("{out}");
+        if fmt == VizFormat::Json {
+            println!();
+        }
+        return Ok(());
+    }
+    let db = flag_val(args, "--db").ok_or("missing --db <path> (or pass --workflow-graph)")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run <id>")?;
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let out = export_run_dag(&j, &run_id, fmt).map_err(|e| e.to_string())?;
+    print!("{out}");
+    if fmt == VizFormat::Json {
+        println!();
     }
     Ok(())
 }

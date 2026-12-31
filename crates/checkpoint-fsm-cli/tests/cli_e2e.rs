@@ -102,6 +102,61 @@ fn cli_demo_inspect_replay_branch_diff_and_verify_journal_e2e() {
     assert!(diff_json["lca_seq"].as_u64().unwrap() >= 1);
     assert!(diff_json["first_divergence_seq"].as_u64().is_some());
 
+    // CLI trace-diff across text, json, dot, mermaid + viz workflow-graph & run DAG.
+    let td_json_s = run(&[
+        "trace-diff",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "main",
+        "alt-plan",
+        "--format",
+        "json",
+    ]);
+    let td_json: Value = serde_json::from_str(&td_json_s).unwrap();
+    assert_eq!(td_json["lca_seq"], diff_json["lca_seq"]);
+    assert!(!td_json["rows"].as_array().unwrap().is_empty());
+    let td_dot = run(&[
+        "trace-diff",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "main",
+        "alt-plan",
+        "--format",
+        "dot",
+    ]);
+    assert!(td_dot.starts_with("digraph G {"));
+    let td_mmd = run(&[
+        "trace-diff",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "main",
+        "alt-plan",
+        "--format",
+        "mermaid",
+    ]);
+    assert!(td_mmd.starts_with("flowchart LR"));
+
+    let viz_wf = run(&[
+        "viz",
+        "--workflow-graph",
+        "agent-fix",
+        "--format",
+        "mermaid",
+    ]);
+    assert!(viz_wf.starts_with("flowchart LR"));
+    assert!(viz_wf.contains("n0[\""));
+    let viz_dag_dot = run(&["viz", "--db", db_s, "--run", run_id, "--format", "dot"]);
+    assert!(viz_dag_dot.starts_with("digraph G {"));
+    let viz_dag_json_s = run(&["viz", "--db", db_s, "--run", run_id, "--format", "json"]);
+    let viz_dag_json: Value = serde_json::from_str(&viz_dag_json_s).unwrap();
+    assert!(viz_dag_json["nodes"].as_array().unwrap().len() >= 2);
+
     let insp = run(&[
         "inspect", "--db", db_s, "--run", run_id, "--branch", "main", "--format", "json",
     ]);
