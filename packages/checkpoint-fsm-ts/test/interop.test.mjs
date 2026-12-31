@@ -14,6 +14,7 @@ import {
   defineWorkflow,
   diffBranches,
   effectIdempotencyKey,
+  hashDelta,
   hashEffects,
   hashEntry,
   hashMigrationDigest,
@@ -187,6 +188,8 @@ test("golden canonical JSON, SHA-256 hash chain, and idempotency key vectors mat
   assert.equal(hashMigrationDigest(mv.branch_tips), mv.expected_migration_digest);
   const uv = vectors.upcast_v2_vector;
   assert.equal(hashUpcastState(uv.state), uv.expected_upcast_hash);
+  const dv = vectors.delta_v2_vector;
+  assert.equal(hashDelta(dv.delta_ops), dv.expected_delta_hash);
 });
 
 test("findRustCli honors CHECKPOINT_FSM_BIN and custom CARGO_TARGET_DIR", () => {
@@ -318,6 +321,19 @@ test("bidirectional Rust <-> TypeScript shared SQLite journal verification, repl
     );
     assert.equal(rustV2Verify.integrity, "ok");
     assert.equal(rustV2Verify.branches[0].tip_hash, tsV2Rep.tip_hash);
+
+    // 6. Rust compacts agent-fix main branch into snapshot_deltas; TS FullAudit verifies parity and catches delta tamper!
+    execFileSync(cli, ["compact", "--db", dbPath, "--run", runId, "--branch", "main", "--keep-full", "2", "--as-deltas", "--format", "json"], {
+      encoding: "utf8",
+    });
+    const jCompact = Journal.open(dbPath);
+    const tsAfterCompact = replayBranch(jCompact, agentFixWorkflow, runId, "main", null, "full_audit");
+    assert.equal(tsAfterCompact.tip_hash, rustRepMain.tip_hash);
+    const deltaRow = jCompact.rawDb().prepare("SELECT seq, delta_json FROM snapshot_deltas WHERE run_id = ? AND branch_id = 'main' LIMIT 1").get(runId);
+    assert.ok(deltaRow, "expected compacted snapshot_deltas row on agent-fix main");
+    jCompact.rawDb().prepare("UPDATE snapshot_deltas SET delta_hash = '0000000000000000000000000000000000000000000000000000000000000000' WHERE run_id = ? AND branch_id = 'main' AND seq = ?").run(runId, deltaRow.seq);
+    assert.throws(() => replayBranch(jCompact, agentFixWorkflow, runId, "main", null, "full_audit"), (err) => err?.name === "TamperDetectedError");
+    jCompact.close();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

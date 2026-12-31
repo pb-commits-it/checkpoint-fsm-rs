@@ -34,6 +34,7 @@ macro_rules! ok_mk {
 
 pub mod budget;
 pub mod canonical;
+pub mod compaction;
 pub mod error;
 pub mod fsm;
 pub mod journal;
@@ -43,6 +44,7 @@ pub mod runner;
 
 pub use budget::*;
 pub use canonical::*;
+pub use compaction::*;
 pub use error::*;
 pub use fsm::*;
 pub use journal::*;

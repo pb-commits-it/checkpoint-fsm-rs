@@ -558,6 +558,15 @@ fn rust_matches_shared_golden_canonical_and_hash_vectors() {
         uv["expected_upcast_hash"].as_str().unwrap(),
         "upcast_v2_vector mismatch"
     );
+
+    let dv = &doc["delta_v2_vector"];
+    let ops: Vec<checkpoint_fsm::DeltaOp> =
+        serde_json::from_value(dv["delta_ops"].clone()).unwrap();
+    assert_eq!(
+        checkpoint_fsm::hash_delta(&ops).unwrap(),
+        dv["expected_delta_hash"].as_str().unwrap(),
+        "delta_v2_vector mismatch"
+    );
 }
 
 proptest! {

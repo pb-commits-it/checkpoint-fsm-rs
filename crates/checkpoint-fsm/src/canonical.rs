@@ -16,6 +16,7 @@ const DOM_RUN_V1: &str = "checkpoint-fsm:v1:run";
 const DOM_RUN_V2: &str = "checkpoint-fsm:v2:run";
 const DOM_MIGRATION_V2: &str = "checkpoint-fsm:v2:migration";
 const DOM_UPCAST_V2: &str = "checkpoint-fsm:v2:upcast";
+const DOM_DELTA_V2: &str = "checkpoint-fsm:v2:delta";
 
 type CRes<T> = Result<T, CanonicalError>;
 
@@ -248,6 +249,20 @@ pub fn hash_upcast_state<T: Serialize + ?Sized>(s: &T) -> CRes<String> {
 pub fn hash_upcast_state_raw_json(raw: &str) -> CRes<String> {
     Ok(sha256_domain_hex(
         DOM_UPCAST_V2,
+        &canonicalize_raw_json(raw)?,
+    ))
+}
+
+pub fn hash_delta<T: Serialize + ?Sized>(delta: &T) -> CRes<String> {
+    Ok(sha256_domain_hex(
+        DOM_DELTA_V2,
+        &canonical_json_string(delta)?,
+    ))
+}
+
+pub fn hash_delta_raw_json(raw: &str) -> CRes<String> {
+    Ok(sha256_domain_hex(
+        DOM_DELTA_V2,
         &canonicalize_raw_json(raw)?,
     ))
 }

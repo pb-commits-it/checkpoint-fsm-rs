@@ -23,9 +23,12 @@ CREATE TABLE IF NOT EXISTS effect_ledger (idempotency_key TEXT PRIMARY KEY, run_
 CREATE INDEX IF NOT EXISTS idx_effect_ledger_branch_queue ON effect_ledger(run_id, branch_id, applied_seq, seq, effect_index);`;
 
 const SCHEMA_V2_ADDITIVE_SQL = `
-CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, from_version TEXT NOT NULL, to_version TEXT NOT NULL, pre_digest TEXT NOT NULL, post_digest TEXT NOT NULL, branches_verified INTEGER NOT NULL, migrated_at_ms INTEGER NOT NULL);`;
+CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, from_version TEXT NOT NULL, to_version TEXT NOT NULL, pre_digest TEXT NOT NULL, post_digest TEXT NOT NULL, branches_verified INTEGER NOT NULL, migrated_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS snapshot_deltas (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, base_branch_id TEXT NOT NULL, base_seq INTEGER NOT NULL, delta_json TEXT NOT NULL, delta_hash TEXT NOT NULL, state_hash TEXT NOT NULL, PRIMARY KEY (run_id, branch_id, seq), FOREIGN KEY (run_id, branch_id, seq) REFERENCES journal_entries(run_id, branch_id, seq), FOREIGN KEY (run_id, base_branch_id, base_seq) REFERENCES snapshots(run_id, branch_id, seq) ON DELETE RESTRICT);
+CREATE INDEX IF NOT EXISTS idx_snapshot_deltas_base ON snapshot_deltas(run_id, base_branch_id, base_seq);
+CREATE TABLE IF NOT EXISTS compaction_log (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, branch_id TEXT NOT NULL, pruned_snapshots INTEGER NOT NULL, deltas_created INTEGER NOT NULL, retained_full_snapshots INTEGER NOT NULL, min_retained_seq INTEGER NOT NULL, compacted_at_ms INTEGER NOT NULL);`;
 
-const V2_ADDITIVE_TABLES = ["schema_migrations"] as const;
+const V2_ADDITIVE_TABLES = ["schema_migrations", "snapshot_deltas", "compaction_log"] as const;
 const Q_RUN_V1 = "SELECT run_id, workflow_name, initial_state_json, budget_limit_json, checkpoint_interval, created_at_ms, 1 AS state_schema_version FROM runs";
 const Q_RUN_V2 = "SELECT run_id, workflow_name, initial_state_json, budget_limit_json, checkpoint_interval, created_at_ms, state_schema_version FROM runs";
 
@@ -103,6 +106,8 @@ const KERNEL_COLS: Record<string, readonly (readonly string[])[]> = {
   snapshots: [["run_id:TEXT:1:1", "branch_id:TEXT:1:2", "seq:INTEGER:1:3", "state_json:TEXT:1:0", "state_hash:TEXT:1:0"]],
   effect_ledger: [["idempotency_key:TEXT:0:1", "run_id:TEXT:1:0", "branch_id:TEXT:1:0", "seq:INTEGER:1:0", "effect_index:INTEGER:1:0", "effect_json:TEXT:1:0", "status:TEXT:1:0", "attempts:INTEGER:1:0", "outcome_event_json:TEXT:0:0", "usage_json:TEXT:0:0", "error_text:TEXT:0:0", "applied_seq:INTEGER:0:0", "cancelled_at_seq:INTEGER:0:0", "updated_at_ms:INTEGER:1:0"]],
   schema_migrations: [["id:INTEGER:0:1", "from_version:TEXT:1:0", "to_version:TEXT:1:0", "pre_digest:TEXT:1:0", "post_digest:TEXT:1:0", "branches_verified:INTEGER:1:0", "migrated_at_ms:INTEGER:1:0"]],
+  snapshot_deltas: [["run_id:TEXT:1:1", "branch_id:TEXT:1:2", "seq:INTEGER:1:3", "base_branch_id:TEXT:1:0", "base_seq:INTEGER:1:0", "delta_json:TEXT:1:0", "delta_hash:TEXT:1:0", "state_hash:TEXT:1:0"]],
+  compaction_log: [["id:INTEGER:0:1", "run_id:TEXT:1:0", "branch_id:TEXT:1:0", "pruned_snapshots:INTEGER:1:0", "deltas_created:INTEGER:1:0", "retained_full_snapshots:INTEGER:1:0", "min_retained_seq:INTEGER:1:0", "compacted_at_ms:INTEGER:1:0"]],
 };
 
 function parseEntryRow(r: SqlRow): JournalEntry {
@@ -582,7 +587,7 @@ export class Journal {
       this.db.prepare("UPDATE branches SET status='completed' WHERE run_id=? AND branch_id=?").run(runId, brId);
     }
     if (newSeq % run.checkpoint_interval === 0 || term || viol !== null) {
-      this.db.prepare("INSERT OR REPLACE INTO snapshots VALUES(?,?,?,?,?)").run(runId, brId, newSeq, stJ, stH);
+      this.db.prepare("INSERT INTO snapshots(run_id,branch_id,seq,state_json,state_hash) VALUES(?,?,?,?,?)").run(runId, brId, newSeq, stJ, stH);
     }
     return {
       entry: {

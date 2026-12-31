@@ -125,6 +125,35 @@ fn cli_demo_inspect_replay_branch_diff_and_verify_journal_e2e() {
     assert_eq!(mig_json["to_version"], Value::String("2".into()));
     assert_eq!(mig_json["migrated"], Value::Bool(false));
     assert_eq!(mig_json["branches_verified"], Value::from(2));
+
+    // CLI compact with --as-deltas preserves full journal verification and replay parity.
+    let cmp_out = run(&[
+        "compact",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "--branch",
+        "main",
+        "--keep-full",
+        "2",
+        "--as-deltas",
+        "--format",
+        "json",
+    ]);
+    let cmp_json: Value = serde_json::from_str(&cmp_out).unwrap();
+    assert!(cmp_json["retained_full_snapshots"].as_u64().unwrap() >= 2);
+    let verify_after = run(&[
+        "verify-journal",
+        "--db",
+        db_s,
+        "--run",
+        run_id,
+        "--format",
+        "json",
+    ]);
+    let verify_after_json: Value = serde_json::from_str(&verify_after).unwrap();
+    assert_eq!(verify_after_json["integrity"], Value::String("ok".into()));
 }
 
 #[test]

@@ -3,8 +3,8 @@ mod drill;
 mod workflows;
 
 use checkpoint_fsm::{
-    BudgetLimit, BudgetUsage, Clock, ForkMode, Journal, ReplayMode, Runner, SystemClock,
-    VirtualClock, diff_branches, replay_branch,
+    BudgetLimit, BudgetUsage, Clock, CompactionPolicy, ForkMode, Journal, ReplayMode, Runner,
+    SystemClock, VirtualClock, diff_branches, replay_branch,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -23,6 +23,7 @@ USAGE:\n  \
   checkpoint-fsm diff --db <path> --run <id> <branch_a> <branch_b> [--format text|json]\n  \
   checkpoint-fsm verify-journal --db <path> --run <id> [--format text|json]\n  \
   checkpoint-fsm migrate --db <path> [--format text|json]\n  \
+  checkpoint-fsm compact --db <path> --run <id> [--branch main] [--keep-full <N>] [--as-deltas] [--format text|json]\n  \
   checkpoint-fsm kill9-drill [--dir <path>] [--format text|json]\n  \
   checkpoint-fsm bench [--steps 10000] [--append-iters 300] [--checkpoint-interval 16] [--dir <path>] [--format text|json]\n"
 }
@@ -51,6 +52,7 @@ fn main() -> ExitCode {
         "diff" => cmd_diff(rest),
         "verify-journal" => cmd_verify(rest),
         "migrate" => cmd_migrate(rest),
+        "compact" => cmd_compact(rest),
         "kill9-drill" => cmd_kill9_drill(rest),
         "bench" => cmd_bench(rest),
         "_drill-worker" => drill::run_drill_worker(rest),
@@ -550,6 +552,46 @@ fn cmd_migrate(args: &[String]) -> Result<(), String> {
             report.migrated,
             report.branches_verified,
             report.post_digest
+        );
+    }
+    Ok(())
+}
+
+fn cmd_compact(args: &[String]) -> Result<(), String> {
+    let db = flag_val(args, "--db").ok_or("missing --db <path>")?;
+    let run_id = flag_val(args, "--run").ok_or("missing --run <id>")?;
+    let branch = flag_val(args, "--branch").unwrap_or_else(|| "main".into());
+    let keep_full: usize = flag_val(args, "--keep-full")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("bad --keep-full: {e}"))?
+        .unwrap_or(4);
+    let as_deltas = args.iter().any(|a| a == "--as-deltas");
+    let fmt = flag_val(args, "--format").unwrap_or_else(|| "text".into());
+    let j = Journal::open(&db).map_err(|e| e.to_string())?;
+    let policy = CompactionPolicy {
+        max_full_snapshots: keep_full,
+        preserve_fork_anchors: true,
+        convert_pruned_to_delta: as_deltas,
+    };
+    let report = j
+        .compact_snapshots(&run_id, &branch, policy, SystemClock.now_ms())
+        .map_err(|e| e.to_string())?;
+    if fmt == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "compact {}:{} pruned={} deltas_created={} retained={} bytes={}->{}",
+            report.run_id,
+            report.branch_id,
+            report.pruned_snapshots,
+            report.deltas_created,
+            report.retained_full_snapshots,
+            report.bytes_before,
+            report.bytes_after
         );
     }
     Ok(())

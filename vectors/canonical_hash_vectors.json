@@ -143,5 +143,63 @@
       ]
     },
     "expected_upcast_hash": "7a743ecf81a4784e7f88648c14fdccbf540c907163e4f04668437f091ebdf8e2"
+  },
+  "delta_v2_vector": {
+    "delta_ops": [
+      {
+        "op": "truncate_array",
+        "path": [
+          {
+            "k": "items"
+          }
+        ],
+        "len": 11
+      },
+      {
+        "op": "remove",
+        "path": [
+          {
+            "k": "obsolete"
+          }
+        ]
+      },
+      {
+        "op": "set",
+        "path": [
+          {
+            "k": "items"
+          },
+          {
+            "i": 2
+          }
+        ],
+        "value": "two"
+      },
+      {
+        "op": "set",
+        "path": [
+          {
+            "k": "items"
+          },
+          {
+            "i": 10
+          }
+        ],
+        "value": "ten"
+      },
+      {
+        "op": "set",
+        "path": [
+          {
+            "k": "meta"
+          },
+          {
+            "k": "step"
+          }
+        ],
+        "value": 42
+      }
+    ],
+    "expected_delta_hash": "c3674a8dd0898f0b6c4459ccb9fea049ef091d42902bd061fa4994c2de69c777"
   }
 }

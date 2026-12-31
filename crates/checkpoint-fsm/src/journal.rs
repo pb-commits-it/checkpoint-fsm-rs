@@ -1,5 +1,9 @@
 use crate::budget::{BudgetLimit, BudgetSpent, BudgetUsage, BudgetViolation};
 use crate::canonical::*;
+use crate::compaction::{
+    CompactionCrashPoint, CompactionPolicy, CompactionReport, DeltaOp, apply_state_delta,
+    compute_state_delta,
+};
 use crate::error::KernelError;
 use crate::fsm::{PhaseEnum, Workflow, execute_pure_step, validate_graph};
 use crate::migration::{MigrationReport, SchemaMigrationRecord};
@@ -7,7 +11,8 @@ use crate::replay::fold_entries;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 pub const MIN_SUPPORTED_SCHEMA_VERSION: &str = "1";
@@ -25,9 +30,13 @@ CREATE TABLE IF NOT EXISTS effect_ledger (idempotency_key TEXT PRIMARY KEY, run_
 CREATE INDEX IF NOT EXISTS idx_effect_ledger_branch_queue ON effect_ledger(run_id, branch_id, applied_seq, seq, effect_index);";
 
 const SCHEMA_V2_ADDITIVE_TABLES_SQL: &str = "
-CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, from_version TEXT NOT NULL, to_version TEXT NOT NULL, pre_digest TEXT NOT NULL, post_digest TEXT NOT NULL, branches_verified INTEGER NOT NULL, migrated_at_ms INTEGER NOT NULL);";
+CREATE TABLE IF NOT EXISTS schema_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, from_version TEXT NOT NULL, to_version TEXT NOT NULL, pre_digest TEXT NOT NULL, post_digest TEXT NOT NULL, branches_verified INTEGER NOT NULL, migrated_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS snapshot_deltas (run_id TEXT NOT NULL, branch_id TEXT NOT NULL, seq INTEGER NOT NULL, base_branch_id TEXT NOT NULL, base_seq INTEGER NOT NULL, delta_json TEXT NOT NULL, delta_hash TEXT NOT NULL, state_hash TEXT NOT NULL, PRIMARY KEY (run_id, branch_id, seq), FOREIGN KEY (run_id, branch_id, seq) REFERENCES journal_entries(run_id, branch_id, seq), FOREIGN KEY (run_id, base_branch_id, base_seq) REFERENCES snapshots(run_id, branch_id, seq) ON DELETE RESTRICT);
+CREATE INDEX IF NOT EXISTS idx_snapshot_deltas_base ON snapshot_deltas(run_id, base_branch_id, base_seq);
+CREATE TABLE IF NOT EXISTS compaction_log (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, branch_id TEXT NOT NULL, pruned_snapshots INTEGER NOT NULL, deltas_created INTEGER NOT NULL, retained_full_snapshots INTEGER NOT NULL, min_retained_seq INTEGER NOT NULL, compacted_at_ms INTEGER NOT NULL);";
 
-const V2_ADDITIVE_TABLE_NAMES: &[&str] = &["schema_migrations"];
+const V2_ADDITIVE_TABLE_NAMES: &[&str] =
+    &["schema_migrations", "snapshot_deltas", "compaction_log"];
 
 const Q_INS_EFF: &str = "INSERT INTO effect_ledger(idempotency_key,run_id,branch_id,seq,effect_index,effect_json,status,attempts,cancelled_at_seq,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9)";
 const Q_RUN_V1: &str = "SELECT run_id,workflow_name,initial_state_json,budget_limit_json,checkpoint_interval,created_at_ms,1 AS state_schema_version FROM runs";
@@ -171,7 +180,7 @@ fn with_immediate_tx_conn<T>(conn: &Connection, f: impl FnOnce(&Connection) -> K
     Ok(v)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> KRes<bool> {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> KRes<bool> {
     let q = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)";
     let exists: i64 = conn.query_row(q, [name], |r| r.get(0))?;
     Ok(exists != 0)
@@ -227,6 +236,12 @@ fn expected_kernel_cols(table: &str) -> Option<&'static [&'static str]> {
         ]),
         "schema_migrations" => Some(&[
             "id:INTEGER:0:1,from_version:TEXT:1:0,to_version:TEXT:1:0,pre_digest:TEXT:1:0,post_digest:TEXT:1:0,branches_verified:INTEGER:1:0,migrated_at_ms:INTEGER:1:0",
+        ]),
+        "snapshot_deltas" => Some(&[
+            "run_id:TEXT:1:1,branch_id:TEXT:1:2,seq:INTEGER:1:3,base_branch_id:TEXT:1:0,base_seq:INTEGER:1:0,delta_json:TEXT:1:0,delta_hash:TEXT:1:0,state_hash:TEXT:1:0",
+        ]),
+        "compaction_log" => Some(&[
+            "id:INTEGER:0:1,run_id:TEXT:1:0,branch_id:TEXT:1:0,pruned_snapshots:INTEGER:1:0,deltas_created:INTEGER:1:0,retained_full_snapshots:INTEGER:1:0,min_retained_seq:INTEGER:1:0,compacted_at_ms:INTEGER:1:0",
         ]),
         _ => None,
     }
@@ -366,7 +381,7 @@ impl JournalEntry {
         let iq = "INSERT INTO journal_entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)";
         c.execute(iq, params![a, b, s, p, h, ph, ev, sh, ej, eh, &sp, t])?;
         if snap {
-            let sq = "INSERT OR REPLACE INTO snapshots VALUES(?1,?2,?3,?4,?5)";
+            let sq = "INSERT INTO snapshots(run_id,branch_id,seq,state_json,state_hash) VALUES(?1,?2,?3,?4,?5)";
             c.execute(sq, params![a, b, s, st_j, sh])?;
         }
         Ok(e)
@@ -430,6 +445,18 @@ impl Journal {
     /// Opt-in weaker durability (`PRAGMA synchronous = NORMAL`) for throughput benchmarking only.
     pub fn set_synchronous_normal(&self) -> KRes<()> {
         self.conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        Ok(())
+    }
+    /// Configure SQLite page cache size (`PRAGMA cache_size`).
+    pub fn set_cache_size_pages(&self, pages: i64) -> KRes<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA cache_size={pages};"))?;
+        Ok(())
+    }
+    /// Configure SQLite WAL autocheckpoint threshold (`PRAGMA wal_autocheckpoint`).
+    pub fn set_wal_autocheckpoint(&self, pages: u32) -> KRes<()> {
+        self.conn
+            .execute_batch(&format!("PRAGMA wal_autocheckpoint={pages};"))?;
         Ok(())
     }
     pub(crate) fn conn(&self) -> &Connection {
@@ -657,6 +684,290 @@ impl Journal {
     ) -> KRes<AppendOutcome<W::State, W::Effect>> {
         self.with_immediate_tx(|c| append_step_in_tx((c, run, br), wf, ev, u, now, None))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_step_with_delta<W: Workflow>(
+        &self,
+        wf: &W,
+        run: &str,
+        br: &str,
+        ev: &W::Event,
+        u: BudgetUsage,
+        now: u64,
+        delta_interval: u64,
+    ) -> KRes<AppendOutcome<W::State, W::Effect>> {
+        if delta_interval == 0 {
+            return Err(KernelError::InvalidInput("delta_interval >= 1".into()));
+        }
+        validate_safe_u64(delta_interval)?;
+        self.with_immediate_tx(|c| {
+            require_schema_v2(c)?;
+            let rr = query_run(c, run)?;
+            let out = append_step_in_tx((c, run, br), wf, ev, u, now, None)?;
+            let seq = out.entry.seq;
+            let full = seq % rr.checkpoint_interval == 0
+                || W::is_terminal(W::phase(&out.state))
+                || out.budget_violation.is_some();
+            if !full && seq % delta_interval == 0 {
+                let segs = resolve_segments_on((c, run, br), Some(seq.saturating_sub(1)))?;
+                if let Some((b_br, b_seq, bj, bh)) = latest_full_snap(c, run, &segs)? {
+                    if hash_state_raw_json(&bj).map_err(tamper)? != bh {
+                        return Err(tamper(format!("base snapshot tamper at seq {b_seq}")));
+                    }
+                    let tj = canonical_json_string(&out.state)?;
+                    write_delta_row(
+                        c,
+                        (run, br, seq),
+                        (&b_br, b_seq, &bj),
+                        (&tj, &out.entry.state_hash),
+                        false,
+                    )?;
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn compact_snapshots(
+        &self,
+        run: &str,
+        br: &str,
+        policy: CompactionPolicy,
+        now_ms: u64,
+    ) -> KRes<CompactionReport> {
+        let mut noop = |_: CompactionCrashPoint| Ok(());
+        self.compact_snapshots_with_hook(run, br, policy, now_ms, &mut noop)
+    }
+
+    pub fn compact_snapshots_with_hook(
+        &self,
+        run: &str,
+        br: &str,
+        policy: CompactionPolicy,
+        now_ms: u64,
+        hook: &mut dyn FnMut(CompactionCrashPoint) -> KRes<()>,
+    ) -> KRes<CompactionReport> {
+        if policy.max_full_snapshots < 2 {
+            return Err(KernelError::InvalidInput("max_full_snapshots >= 2".into()));
+        }
+        validate_safe_u64(now_ms)?;
+        let report = self.with_immediate_tx(|c| {
+            require_schema_v2(c)?;
+            let _ = query_run(c, run)?;
+            let br_rec = query_branch((c, run, br))?;
+            let q = "SELECT seq,state_json,state_hash FROM snapshots WHERE run_id=?1 AND branch_id=?2 ORDER BY seq ASC";
+            let snaps: Vec<(u64, String, String)> = query_all(c, q, params![run, br], |r| Ok((u64_col(r, 0)?, r.get(1)?, r.get(2)?)))?;
+            let bytes_before = snapshot_storage_bytes(c, run, br)?;
+            let smap: BTreeMap<u64, (&str, &str)> = snaps.iter().map(|(s, j, h)| (*s, (j.as_str(), h.as_str()))).collect();
+            for (&s, &(sj, sh)) in &smap {
+                if hash_state_raw_json(sj).map_err(tamper)? != sh {
+                    return Err(tamper(format!("snapshot tamper at seq {s}")));
+                }
+            }
+            let mut ret = compute_pinned_seqs(c, run, &br_rec, &snaps, &smap, policy.preserve_fork_anchors)?;
+            if ret.len() < policy.max_full_snapshots {
+                let cands: Vec<u64> = snaps.iter().map(|(s, _, _)| *s).filter(|s| !ret.contains(s)).collect();
+                let slots = policy.max_full_snapshots - ret.len();
+                if cands.len() <= slots {
+                    ret.extend(cands);
+                } else {
+                    for k in 0..slots {
+                        ret.insert(cands[(k + 1) * cands.len() / (slots + 1)]);
+                    }
+                }
+            }
+            let prune: Vec<(u64, &str, &str)> = snaps.iter().filter(|(s, _, _)| !ret.contains(s)).map(|(s, j, h)| (*s, j.as_str(), h.as_str())).collect();
+            let mut deltas_created = 0usize;
+            let dep_q = "SELECT seq,delta_json,delta_hash,state_hash FROM snapshot_deltas WHERE run_id=?1 AND branch_id=?2 AND base_branch_id=?2 AND base_seq=?3 ORDER BY seq";
+            for &(pseq, _, _) in &prune {
+                for (ds, dj, dh, dsh) in query_all(c, dep_q, params![run, br, pseq as i64], |r| Ok((u64_col(r, 0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))? {
+                    let recon = reconstruct_verified_delta_on(c, run, br, pseq, &dj, &dh, &dsh)?;
+                    let nb = *ret.range(..ds).next_back().ok_or_else(|| tamper("missing rebase base"))?;
+                    write_delta_row(c, (run, br, ds), (br, nb, smap[&nb].0), (&recon, &dsh), true)?;
+                }
+            }
+            if policy.convert_pruned_to_delta {
+                for &(pseq, tj, th) in &prune {
+                    let bseq = *ret.range(..pseq).next_back().ok_or_else(|| tamper("missing base"))?;
+                    write_delta_row(c, (run, br, pseq), (br, bseq, smap[&bseq].0), (tj, th), true)?;
+                    deltas_created += 1;
+                }
+            }
+            hook(CompactionCrashPoint::AfterDeltaInsertBeforeDelete)?;
+            for &(pseq, _, _) in &prune {
+                c.execute("DELETE FROM snapshots WHERE run_id=?1 AND branch_id=?2 AND seq=?3", params![run, br, pseq as i64])?;
+            }
+            let min_ret = ret.iter().next().copied().unwrap_or(0);
+            let bytes_after = snapshot_storage_bytes(c, run, br)?;
+            let lq = "INSERT INTO compaction_log(run_id,branch_id,pruned_snapshots,deltas_created,retained_full_snapshots,min_retained_seq,compacted_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)";
+            c.execute(lq, params![run, br, prune.len() as i64, deltas_created as i64, ret.len() as i64, min_ret as i64, now_ms as i64])?;
+            hook(CompactionCrashPoint::AfterDeleteBeforeCommit)?;
+            Ok(CompactionReport {
+                run_id: run.into(), branch_id: br.into(), pruned_snapshots: prune.len(), deltas_created,
+                retained_full_snapshots: ret.len(), min_retained_seq: min_ret, bytes_before, bytes_after, compacted_at_ms: now_ms,
+            })
+        })?;
+        hook(CompactionCrashPoint::PostCommit)?;
+        Ok(report)
+    }
+}
+
+fn compute_pinned_seqs(
+    c: &Connection,
+    run: &str,
+    br: &BranchRecord,
+    snaps: &[(u64, String, String)],
+    smap: &BTreeMap<u64, (&str, &str)>,
+    preserve: bool,
+) -> KRes<BTreeSet<u64>> {
+    let mut pinned = BTreeSet::new();
+    if let Some(&(first, _, _)) = snaps.first() {
+        pinned.insert(if br.parent_branch_id.is_none() && smap.contains_key(&0) {
+            0
+        } else {
+            first
+        });
+    }
+    if let Some(&(last, _, _)) = snaps.last() {
+        pinned.insert(last);
+    }
+    if preserve {
+        let brs = query_all(
+            c,
+            "SELECT branch_id FROM branches WHERE run_id=?1 ORDER BY branch_id",
+            [run],
+            |r| Ok(r.get::<_, String>(0)?),
+        )?;
+        for other in brs.into_iter().filter(|o| o != &br.branch_id) {
+            let segs = resolve_segments_on((c, run, &other), None)?;
+            if let Some(pos) = segs
+                .iter()
+                .position(|(b, _, _)| b.branch_id == br.branch_id)
+                && pos + 1 < segs.len()
+                && let Some((&anc, _)) = smap
+                    .range(..=segs[pos].2.unwrap_or(segs[pos + 1].0.fork_seq))
+                    .next_back()
+            {
+                pinned.insert(anc);
+            }
+        }
+    }
+    let q = "SELECT DISTINCT base_seq FROM snapshot_deltas WHERE run_id=?1 AND base_branch_id=?2 AND branch_id!=?2";
+    pinned.extend(
+        query_all(c, q, params![run, &br.branch_id], |r| u64_col(r, 0))?
+            .into_iter()
+            .filter(|s| smap.contains_key(s)),
+    );
+    Ok(pinned)
+}
+
+fn write_delta_row(
+    c: &Connection,
+    (run, br, seq): (&str, &str, u64),
+    (b_br, b_seq, bj): (&str, u64, &str),
+    (tj, th): (&str, &str),
+    replace: bool,
+) -> KRes<()> {
+    let bv: Value = parse_json(&canonicalize_raw_json(bj).map_err(tamper)?)?;
+    let tv: Value = parse_json(&canonicalize_raw_json(tj).map_err(tamper)?)?;
+    let ops = compute_state_delta(&bv, &tv)?;
+    if hash_state(&apply_state_delta(&bv, &ops)?)? != th {
+        return Err(tamper(format!("delta round-trip failed at seq {seq}")));
+    }
+    let dj = canonical_json_string(&ops)?;
+    let dh = hash_delta_raw_json(&dj)?;
+    let verb = if replace {
+        "INSERT OR REPLACE"
+    } else {
+        "INSERT"
+    };
+    let q = format!(
+        "{verb} INTO snapshot_deltas(run_id,branch_id,seq,base_branch_id,base_seq,delta_json,delta_hash,state_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+    );
+    c.execute(
+        &q,
+        params![run, br, seq as i64, b_br, b_seq as i64, &dj, &dh, th],
+    )?;
+    Ok(())
+}
+
+fn latest_full_snap(
+    c: &Connection,
+    run: &str,
+    segs: &[Segment],
+) -> KRes<Option<(String, u64, String, String)>> {
+    let sq = "SELECT seq,state_json,state_hash FROM snapshots WHERE run_id=?1 AND branch_id=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq DESC LIMIT 1";
+    for (b, lo, hi_opt) in segs.iter().rev() {
+        let Some(hi) = hi_opt else { continue };
+        let row: Option<(i64, String, String)> = c
+            .query_row(
+                sq,
+                params![run, &b.branch_id, *lo as i64, *hi as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        if let Some((s, j, h)) = row {
+            return Ok(Some((b.branch_id.clone(), checked_u64(s)?, j, h)));
+        }
+    }
+    Ok(None)
+}
+
+fn snapshot_storage_bytes(c: &Connection, run: &str, br: &str) -> KRes<u64> {
+    let q1 = "SELECT COALESCE(SUM(LENGTH(CAST(state_json AS BLOB))),0) FROM snapshots WHERE run_id=?1 AND branch_id=?2";
+    let q2 = "SELECT COALESCE(SUM(LENGTH(CAST(delta_json AS BLOB))),0) FROM snapshot_deltas WHERE run_id=?1 AND branch_id=?2";
+    let sb: i64 = c.query_row(q1, params![run, br], |r| r.get(0))?;
+    let db: i64 = if table_exists(c, "snapshot_deltas")? {
+        c.query_row(q2, params![run, br], |r| r.get(0))?
+    } else {
+        0
+    };
+    Ok(checked_u64(sb)?.saturating_add(checked_u64(db)?))
+}
+
+pub(crate) fn reconstruct_verified_delta_on(
+    c: &Connection,
+    run: &str,
+    base_br: &str,
+    base_seq: u64,
+    delta_json: &str,
+    delta_hash: &str,
+    expected_sh: &str,
+) -> KRes<String> {
+    if hash_delta_raw_json(delta_json).map_err(tamper)? != delta_hash {
+        return Err(tamper("snapshot delta_hash mismatch"));
+    }
+    let bq =
+        "SELECT state_json,state_hash FROM snapshots WHERE run_id=?1 AND branch_id=?2 AND seq=?3";
+    let (bj, bh): (String, String) = c
+        .query_row(bq, params![run, base_br, base_seq as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?
+        .ok_or_else(|| {
+            tamper(format!(
+                "orphaned delta: missing base ({base_br}@{base_seq})"
+            ))
+        })?;
+    if hash_state_raw_json(&bj).map_err(tamper)? != bh {
+        return Err(tamper(format!("delta base tamper ({base_br}@{base_seq})")));
+    }
+    let eq = "SELECT state_hash FROM journal_entries WHERE run_id=?1 AND branch_id=?2 AND seq=?3";
+    let eh: Option<String> = c
+        .query_row(eq, params![run, base_br, base_seq as i64], |r| r.get(0))
+        .optional()?;
+    if eh.as_deref() != Some(bh.as_str()) {
+        return Err(tamper(format!(
+            "delta base journal mismatch ({base_br}@{base_seq})"
+        )));
+    }
+    let bv: Value = parse_json(&canonicalize_raw_json(&bj).map_err(tamper)?)?;
+    let ops: Vec<DeltaOp> = parse_json(&canonicalize_raw_json(delta_json).map_err(tamper)?)?;
+    let rj = canonical_json_value(&apply_state_delta(&bv, &ops)?).map_err(tamper)?;
+    if hash_state_raw_json(&rj).map_err(tamper)? != expected_sh {
+        return Err(tamper("reconstructed delta state_hash mismatch"));
+    }
+    Ok(rj)
 }
 
 pub(crate) fn resolve_history_on(
@@ -872,17 +1183,50 @@ pub(crate) fn load_raw_snapshot_tail_on(
     (c, run, br): BRef<'_>,
     up_to: Option<u64>,
 ) -> KRes<RawTail> {
-    let sq = "SELECT seq,state_json,state_hash FROM snapshots WHERE run_id=?1 AND branch_id=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq DESC LIMIT 1";
+    let dq = "SELECT seq,base_branch_id,base_seq,delta_json,delta_hash,state_hash FROM snapshot_deltas WHERE run_id=?1 AND branch_id=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq DESC LIMIT 1";
     let run_rec = query_run(c, run)?;
     let rh = run_rec.header_hash()?;
     let segs = resolve_segments_on((c, run, br), up_to)?;
-    let found: Option<(i64, String, String)> = segs.iter().rev().find_map(|(b, lo, hi_opt)| {
-        let p = params![run, &b.branch_id, *lo as i64, (*hi_opt)? as i64];
-        c.query_row(sq, p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .ok()
-    });
-    let (snap_seq, snap_j, snap_h) = match found {
-        Some((s, j, h)) => (checked_u64(s)?, j, h),
+    let mut best = latest_full_snap(c, run, &segs)?.map(|(_, s, j, h)| (s, j, h));
+    if read_schema_version(c)? >= 2 && table_exists(c, "snapshot_deltas")? {
+        for (b, lo, hi_opt) in segs.iter().rev() {
+            let Some(hi) = hi_opt else { continue };
+            let row: Option<(i64, String, i64, String, String, String)> = c
+                .query_row(
+                    dq,
+                    params![run, &b.branch_id, *lo as i64, *hi as i64],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .ok();
+            if let Some((ds, b_br, bs, dj, dh, dsh)) = row {
+                let d_seq = checked_u64(ds)?;
+                if best.as_ref().is_none_or(|(fs, _, _)| d_seq > *fs) {
+                    let rj = reconstruct_verified_delta_on(
+                        c,
+                        run,
+                        &b_br,
+                        checked_u64(bs)?,
+                        &dj,
+                        &dh,
+                        &dsh,
+                    )?;
+                    best = Some((d_seq, rj, dsh));
+                }
+                break;
+            }
+        }
+    }
+    let (snap_seq, snap_j, snap_h) = match best {
+        Some(triple) => triple,
         None => (
             0,
             run_rec.initial_state_json.clone(),

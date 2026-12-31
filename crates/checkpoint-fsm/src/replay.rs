@@ -3,8 +3,9 @@ use crate::canonical::{hash_effects, hash_state, hash_state_raw_json, hash_upcas
 use crate::error::KernelError;
 use crate::fsm::{PhaseEnum, Workflow, execute_pure_step};
 use crate::journal::{
-    BranchStatus, Journal, JournalEntry, check_workflow_match, load_raw_snapshot_tail_on,
-    load_snapshot_tail_on, resolve_segments_on,
+    BranchStatus, Journal, JournalEntry, RunRecord, Segment, check_workflow_match,
+    load_raw_snapshot_tail_on, load_snapshot_tail_on, reconstruct_verified_delta_on,
+    resolve_segments_on, table_exists,
 };
 use crate::migration::{UpcastReplayReport, UpcasterRegistry};
 use rusqlite::params;
@@ -13,6 +14,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const Q_ALL_SNAPS: &str = "SELECT seq,state_json,state_hash FROM snapshots WHERE run_id=?1 AND branch_id=?2 AND seq>=?3 AND seq<=?4";
+const Q_ALL_DELTAS: &str = "SELECT seq,base_branch_id,base_seq,delta_json,delta_hash,state_hash FROM snapshot_deltas WHERE run_id=?1 AND branch_id=?2 AND seq>=?3 AND seq<=?4 ORDER BY seq";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +73,103 @@ fn tamper(e: impl std::fmt::Display) -> KernelError {
     KernelError::TamperDetected(e.to_string())
 }
 
+fn audit_full_raw(
+    j: &Journal,
+    run: &RunRecord,
+    br: &str,
+    up_to: Option<u64>,
+) -> KRes<(Vec<JournalEntry>, BTreeMap<u64, String>)> {
+    let run_id = &run.run_id;
+    let es = j.resolve_history(run_id, br, up_to)?;
+    if hash_state_raw_json(&run.initial_state_json).map_err(tamper)? != es[0].state_hash {
+        return Err(tamper("initial_state_json hash mismatch"));
+    }
+    let segs: Vec<Segment> = resolve_segments_on((j.conn(), run_id, br), up_to)?;
+    let mut snaps = BTreeMap::new();
+    for (seg_br, lo, hi_opt) in &segs {
+        let Some(hi) = hi_opt else { continue };
+        let p = params![run_id, &seg_br.branch_id, *lo as i64, *hi as i64];
+        let mut stmt = j.conn().prepare(Q_ALL_SNAPS)?;
+        let mut rows = stmt.query(p)?;
+        while let Some(r) = rows.next()? {
+            let (seq, sj, sh): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let idx = usize::try_from(seq).map_err(|_| tamper("negative snap seq"))?;
+            let e = es.get(idx).ok_or_else(|| tamper("orphan snap"))?;
+            let ch = hash_state_raw_json(&sj).map_err(tamper)?;
+            if ch != sh || ch != e.state_hash {
+                return Err(tamper(format!("snapshot tamper at seq {seq}")));
+            }
+            snaps.insert(seq as u64, sj);
+        }
+    }
+    if table_exists(j.conn(), "snapshot_deltas")? {
+        for (seg_br, lo, hi_opt) in &segs {
+            let Some(hi) = hi_opt else { continue };
+            let p = params![run_id, &seg_br.branch_id, *lo as i64, *hi as i64];
+            let mut stmt = j.conn().prepare(Q_ALL_DELTAS)?;
+            let mut rows = stmt.query(p)?;
+            while let Some(r) = rows.next()? {
+                let (seq, base_br, bseq, dj, dh, dsh): (i64, String, i64, String, String, String) = (
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                );
+                let idx = usize::try_from(seq).map_err(|_| tamper("negative delta seq"))?;
+                let bs = u64::try_from(bseq).map_err(|_| tamper("negative delta base_seq"))?;
+                let e = es.get(idx).ok_or_else(|| tamper("orphan delta"))?;
+                let recon =
+                    reconstruct_verified_delta_on(j.conn(), run_id, &base_br, bs, &dj, &dh, &dsh)?;
+                if dsh != e.state_hash {
+                    return Err(tamper(format!("delta state_hash mismatch at seq {seq}")));
+                }
+                snaps.entry(seq as u64).or_insert(recon);
+            }
+        }
+    }
+    for (i, e) in es.iter().enumerate() {
+        if e.budget_spent.steps != e.seq {
+            return Err(tamper(format!("step mismatch at seq {}", e.seq)));
+        }
+        if i > 0 {
+            let (p, c) = (&es[i - 1].budget_spent, &e.budget_spent);
+            let ok = c.cost_micro_usd >= p.cost_micro_usd
+                && c.input_tokens >= p.input_tokens
+                && c.output_tokens >= p.output_tokens
+                && c.wall_clock_ms >= p.wall_clock_ms
+                && run
+                    .budget_limit
+                    .check_pre_dispatch(p, &BudgetUsage::ZERO)
+                    .is_ok();
+            if !ok {
+                return Err(tamper(format!("budget audit failed at seq {}", e.seq)));
+            }
+        }
+    }
+    Ok((es, snaps))
+}
+
+fn check_terminal_status<W: Workflow>(
+    j: &Journal,
+    run: &RunRecord,
+    br: &str,
+    tip: &JournalEntry,
+    st: &W::State,
+) -> KRes<()> {
+    let status = j.get_branch(&run.run_id, br)?.status;
+    let breached = run.budget_limit.check_post_step(&tip.budget_spent).is_err();
+    let term = W::is_terminal(W::phase(st));
+    let bad = (breached && status != BranchStatus::HaltedBudget)
+        || (!breached && term && status != BranchStatus::Completed)
+        || (!term && status == BranchStatus::Completed);
+    if bad {
+        return Err(tamper(format!("bad branch status '{}'", status.as_str())));
+    }
+    Ok(())
+}
+
 pub(crate) fn fold_entries<W: Workflow>(
     wf: &W,
     mut state: W::State,
@@ -104,69 +203,23 @@ pub fn replay_branch<W: Workflow>(
 ) -> KRes<ReplayReport<W::State>> {
     let run = j.get_run(run_id)?;
     check_workflow_match(&run, wf)?;
-    let b = (j.conn(), run_id, br);
     let (snap, entries, init) = match mode {
         ReplayMode::FromLatestSnapshot => {
-            let (s, st, es) = load_snapshot_tail_on(b, wf, up_to)?;
+            let (s, st, es) = load_snapshot_tail_on((j.conn(), run_id, br), wf, up_to)?;
             (Some(s), es, st)
         }
         ReplayMode::FullAudit => {
-            let es = j.resolve_history(run_id, br, up_to)?;
-            if hash_state_raw_json(&run.initial_state_json).map_err(tamper)? != es[0].state_hash {
-                return Err(tamper("initial_state_json hash mismatch"));
-            }
+            let (es, _) = audit_full_raw(j, &run, br, up_to)?;
             let st: W::State = serde_json::from_str(&run.initial_state_json).map_err(tamper)?;
             wf.check_invariants(&st)
                 .map_err(KernelError::InvariantViolation)?;
-            for (seg_br, lo, hi_opt) in &resolve_segments_on(b, up_to)? {
-                let Some(hi) = hi_opt else { continue };
-                let p = params![run_id, &seg_br.branch_id, *lo as i64, *hi as i64];
-                let mut stmt = j.conn().prepare(Q_ALL_SNAPS)?;
-                let mut rows = stmt.query(p)?;
-                while let Some(r) = rows.next()? {
-                    let (seq, sj, sh): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                    let idx = usize::try_from(seq).map_err(|_| tamper("negative snap seq"))?;
-                    let e = es.get(idx).ok_or_else(|| tamper("orphan snap"))?;
-                    let ch = hash_state_raw_json(&sj).map_err(tamper)?;
-                    if ch != sh || ch != e.state_hash {
-                        return Err(tamper(format!("snapshot tamper at seq {seq}")));
-                    }
-                }
-            }
-            for (i, e) in es.iter().enumerate() {
-                if e.budget_spent.steps != e.seq {
-                    return Err(tamper(format!("step mismatch at seq {}", e.seq)));
-                }
-                if i > 0 {
-                    let (p, c) = (&es[i - 1].budget_spent, &e.budget_spent);
-                    let ok = c.cost_micro_usd >= p.cost_micro_usd
-                        && c.input_tokens >= p.input_tokens
-                        && c.output_tokens >= p.output_tokens
-                        && c.wall_clock_ms >= p.wall_clock_ms
-                        && run
-                            .budget_limit
-                            .check_pre_dispatch(p, &BudgetUsage::ZERO)
-                            .is_ok();
-                    if !ok {
-                        return Err(tamper(format!("budget audit failed at seq {}", e.seq)));
-                    }
-                }
-            }
             (None, es, st)
         }
     };
     let steps_replayed = entries.len().saturating_sub(1) as u64;
     let (tip, final_state) = fold_entries(wf, init, &entries)?;
     if mode == ReplayMode::FullAudit && up_to.is_none() {
-        let st = j.get_branch(run_id, br)?.status;
-        let breached = run.budget_limit.check_post_step(&tip.budget_spent).is_err();
-        let term = W::is_terminal(W::phase(&final_state));
-        let bad = (breached && st != BranchStatus::HaltedBudget)
-            || (!breached && term && st != BranchStatus::Completed)
-            || (!term && st == BranchStatus::Completed);
-        if bad {
-            return Err(tamper(format!("bad branch status '{}'", st.as_str())));
-        }
+        check_terminal_status::<W>(j, &run, br, &tip, &final_state)?;
     }
     let final_phase = W::phase(&final_state).as_str().into();
     Ok(ReplayReport {
@@ -195,18 +248,17 @@ pub fn replay_branch_upcast<W: Workflow>(
     if run.workflow_name != wf.name() {
         return Err(KernelError::InvalidInput("workflow mismatch".into()));
     }
-    let from_ver = run.state_schema_version;
-    let to_ver = W::STATE_SCHEMA_VERSION;
+    let (from_ver, to_ver) = (run.state_schema_version, W::STATE_SCHEMA_VERSION);
     if from_ver > to_ver {
         return Err(KernelError::InvalidInput(format!(
-            "cannot downgrade run state_schema_version {from_ver} to workflow {to_ver}"
+            "cannot downgrade v{from_ver} to v{to_ver}"
         )));
     }
     if from_ver == to_ver {
-        let rep = replay_branch(j, wf, run_id, br, up_to, mode)?;
-        let upcast_state_hash = hash_upcast_state(&rep.final_state)?;
+        let report = replay_branch(j, wf, run_id, br, up_to, mode)?;
+        let upcast_state_hash = hash_upcast_state(&report.final_state)?;
         return Ok(UpcastReplayReport {
-            report: rep,
+            report,
             source_state_schema_version: from_ver,
             target_state_schema_version: to_ver,
             upcast_state_hash,
@@ -215,72 +267,33 @@ pub fn replay_branch_upcast<W: Workflow>(
     }
     if !registry.can_upcast(from_ver, to_ver) {
         return Err(KernelError::InvalidInput(format!(
-            "missing upcaster path from v{from_ver} to v{to_ver}"
+            "missing upcaster v{from_ver} -> v{to_ver}"
         )));
     }
-    let b = (j.conn(), run_id, br);
-    let mut snap_by_seq: BTreeMap<u64, String> = BTreeMap::new();
-    let (snap_used, entries, start_raw) = match mode {
+    let (snap_used, entries, start_raw, snap_by_seq) = match mode {
         ReplayMode::FromLatestSnapshot => {
-            let (s, raw_j, es) = load_raw_snapshot_tail_on(b, up_to)?;
-            snap_by_seq.insert(s, raw_j.clone());
-            (Some(s), es, raw_j)
+            let (s, raw_j, es) = load_raw_snapshot_tail_on((j.conn(), run_id, br), up_to)?;
+            let mut m = BTreeMap::new();
+            m.insert(s, raw_j.clone());
+            (Some(s), es, raw_j, m)
         }
         ReplayMode::FullAudit => {
-            let es = j.resolve_history(run_id, br, up_to)?;
-            if hash_state_raw_json(&run.initial_state_json).map_err(tamper)? != es[0].state_hash {
-                return Err(tamper("initial_state_json hash mismatch"));
-            }
-            for (seg_br, lo, hi_opt) in &resolve_segments_on(b, up_to)? {
-                let Some(hi) = hi_opt else { continue };
-                let p = params![run_id, &seg_br.branch_id, *lo as i64, *hi as i64];
-                let mut stmt = j.conn().prepare(Q_ALL_SNAPS)?;
-                let mut rows = stmt.query(p)?;
-                while let Some(r) = rows.next()? {
-                    let (seq, sj, sh): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
-                    let idx = usize::try_from(seq).map_err(|_| tamper("negative snap seq"))?;
-                    let e = es.get(idx).ok_or_else(|| tamper("orphan snap"))?;
-                    let ch = hash_state_raw_json(&sj).map_err(tamper)?;
-                    if ch != sh || ch != e.state_hash {
-                        return Err(tamper(format!("snapshot tamper at seq {seq}")));
-                    }
-                    snap_by_seq.insert(seq as u64, sj);
-                }
-            }
-            for (i, e) in es.iter().enumerate() {
-                if e.budget_spent.steps != e.seq {
-                    return Err(tamper(format!("step mismatch at seq {}", e.seq)));
-                }
-                if i > 0 {
-                    let (p, c) = (&es[i - 1].budget_spent, &e.budget_spent);
-                    let ok = c.cost_micro_usd >= p.cost_micro_usd
-                        && c.input_tokens >= p.input_tokens
-                        && c.output_tokens >= p.output_tokens
-                        && c.wall_clock_ms >= p.wall_clock_ms
-                        && run
-                            .budget_limit
-                            .check_pre_dispatch(p, &BudgetUsage::ZERO)
-                            .is_ok();
-                    if !ok {
-                        return Err(tamper(format!("budget audit failed at seq {}", e.seq)));
-                    }
-                }
-            }
-            (None, es, run.initial_state_json.clone())
+            let (es, m) = audit_full_raw(j, &run, br, up_to)?;
+            (None, es, run.initial_state_json.clone(), m)
         }
     };
-    let (start_up_json, _) = registry.upcast_state_raw_json(&start_raw, from_ver, to_ver)?;
+    let (start_up, _) = registry.upcast_state_raw_json(&start_raw, from_ver, to_ver)?;
     let mut state: W::State =
-        serde_json::from_str(&start_up_json).map_err(|e| KernelError::ReplayDivergence {
+        serde_json::from_str(&start_up).map_err(|e| KernelError::ReplayDivergence {
             seq: entries[0].seq,
-            detail: format!("failed to decode upcasted start state: {e}"),
+            detail: format!("decode upcasted start state: {e}"),
         })?;
     wf.check_invariants(&state)
         .map_err(KernelError::InvariantViolation)?;
     if W::phase(&state).as_str() != entries[0].phase {
         return Err(KernelError::ReplayDivergence {
             seq: entries[0].seq,
-            detail: "upcasted start phase mismatch".into(),
+            detail: "start phase mismatch".into(),
         });
     }
     let mut snapshots_checked = 0usize;
@@ -289,17 +302,17 @@ pub fn replay_branch_upcast<W: Workflow>(
         if hash_state(&state)? != hash_state_raw_json(&up_s0)? {
             return Err(KernelError::ReplayDivergence {
                 seq: entries[0].seq,
-                detail: "upcaster commutativity drift at start snapshot".into(),
+                detail: "commutativity drift".into(),
             });
         }
         snapshots_checked += 1;
     }
     for e in entries.iter().skip(1) {
-        let up_ev_json = registry.upcast_event_raw_json(&e.event_json, from_ver, to_ver)?;
+        let up_ev = registry.upcast_event_raw_json(&e.event_json, from_ver, to_ver)?;
         let ev: W::Event =
-            serde_json::from_str(&up_ev_json).map_err(|err| KernelError::ReplayDivergence {
+            serde_json::from_str(&up_ev).map_err(|err| KernelError::ReplayDivergence {
                 seq: e.seq,
-                detail: format!("failed to decode upcasted event: {err}"),
+                detail: format!("decode upcasted event: {err}"),
             })?;
         let out = execute_pure_step(wf, &state, &ev)?;
         if W::phase(&out.state).as_str() != e.phase {
@@ -313,7 +326,7 @@ pub fn replay_branch_upcast<W: Workflow>(
             if hash_state(&out.state)? != hash_state_raw_json(&up_snap)? {
                 return Err(KernelError::ReplayDivergence {
                     seq: e.seq,
-                    detail: format!("upcaster commutativity drift at snapshot seq {}", e.seq),
+                    detail: format!("upcaster commutativity drift at seq {}", e.seq),
                 });
             }
             snapshots_checked += 1;
@@ -325,27 +338,17 @@ pub fn replay_branch_upcast<W: Workflow>(
         .ok_or_else(|| tamper("empty history"))?
         .clone();
     if mode == ReplayMode::FullAudit && up_to.is_none() {
-        let st = j.get_branch(run_id, br)?.status;
-        let breached = run.budget_limit.check_post_step(&tip.budget_spent).is_err();
-        let term = W::is_terminal(W::phase(&state));
-        let bad = (breached && st != BranchStatus::HaltedBudget)
-            || (!breached && term && st != BranchStatus::Completed)
-            || (!term && st == BranchStatus::Completed);
-        if bad {
-            return Err(tamper(format!("bad branch status '{}'", st.as_str())));
-        }
+        check_terminal_status::<W>(j, &run, br, &tip, &state)?;
     }
-    let steps_replayed = entries.len().saturating_sub(1) as u64;
-    let final_phase = W::phase(&state).as_str().into();
     let upcast_state_hash = hash_upcast_state(&state)?;
     Ok(UpcastReplayReport {
         report: ReplayReport {
             run_id: run_id.into(),
             branch_id: br.into(),
             tip_seq: tip.seq,
-            steps_replayed,
+            steps_replayed: entries.len().saturating_sub(1) as u64,
             snapshot_seq_used: snap_used,
-            final_phase,
+            final_phase: W::phase(&state).as_str().into(),
             final_state: state,
             final_budget_spent: tip.budget_spent,
             tip_hash: tip.entry_hash,
@@ -381,9 +384,8 @@ pub fn diff_branches<W: Workflow>(
     let rb = replay_branch(j, wf, run_id, br_b, None, ReplayMode::FullAudit)?;
     let div_diffs = match first_div {
         Some(d) if d <= ra.tip_seq && d <= rb.tip_seq => {
-            let m = ReplayMode::FromLatestSnapshot;
-            let da = replay_branch(j, wf, run_id, br_a, Some(d), m)?;
-            let db = replay_branch(j, wf, run_id, br_b, Some(d), m)?;
+            let da = replay_branch(j, wf, run_id, br_a, Some(d), ReplayMode::FromLatestSnapshot)?;
+            let db = replay_branch(j, wf, run_id, br_b, Some(d), ReplayMode::FromLatestSnapshot)?;
             diff_json_states(&jval(&da.final_state), &jval(&db.final_state))
         }
         _ => vec![],

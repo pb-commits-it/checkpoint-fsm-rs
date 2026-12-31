@@ -1,5 +1,5 @@
 import { ZERO_USAGE, type BudgetSpent } from "./budget.js";
-import { hashStateRawJson } from "./canonical.js";
+import { MAX_JSON_DEPTH, canonicalJson, canonicalizeRawJson, hashDeltaRawJson, hashStateRawJson } from "./canonical.js";
 import type { Workflow } from "./fsm.js";
 import { Journal, TamperDetectedError, foldEntries, type JournalEntry } from "./journal.js";
 
@@ -54,7 +54,8 @@ export function replayBranch<P extends string, S extends { readonly phase: P }, 
     const inv = wf.checkInvariants(startState);
     if (inv !== null) throw new Error(`invariant violation: ${inv}`);
     const snapStmt = journal.rawDb().prepare("SELECT seq, state_json, state_hash FROM snapshots WHERE run_id = ? AND branch_id = ? AND seq >= ? AND seq <= ?");
-    for (const seg of journal.resolveSegments(runId, branchId, upToSeq)) {
+    const segs = journal.resolveSegments(runId, branchId, upToSeq);
+    for (const seg of segs) {
       if (seg.high_seq === null) continue;
       for (const r of snapStmt.all(runId, seg.branch.branch_id, seg.low_seq, seg.high_seq) as Record<string, unknown>[]) {
         const seq = r["seq"] as number;
@@ -64,6 +65,29 @@ export function replayBranch<P extends string, S extends { readonly phase: P }, 
         if (!e) throw new TamperDetectedError(`orphan snapshot at seq ${seq}`);
         const ch = hashStateRawJson(sj);
         if (ch !== sh || ch !== e.state_hash) throw new TamperDetectedError(`snapshot tamper at seq ${seq}`);
+      }
+    }
+    const hasDeltas = journal.rawDb().prepare("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='snapshot_deltas') AS e").get() as Record<string, unknown> | undefined;
+    if (hasDeltas && Number(hasDeltas["e"]) !== 0) {
+      const dStmt = journal.rawDb().prepare("SELECT seq, base_branch_id, base_seq, delta_json, delta_hash, state_hash FROM snapshot_deltas WHERE run_id = ? AND branch_id = ? AND seq >= ? AND seq <= ?");
+      const bSnapStmt = journal.rawDb().prepare("SELECT state_json, state_hash FROM snapshots WHERE run_id = ? AND branch_id = ? AND seq = ?");
+      const bEntStmt = journal.rawDb().prepare("SELECT state_hash FROM journal_entries WHERE run_id = ? AND branch_id = ? AND seq = ?");
+      for (const seg of segs) {
+        if (seg.high_seq === null) continue;
+        for (const r of dStmt.all(runId, seg.branch.branch_id, seg.low_seq, seg.high_seq) as Record<string, unknown>[]) {
+          const [seq, baseBr, baseSeq, dj, dh, dsh] = [r["seq"] as number, r["base_branch_id"] as string, r["base_seq"] as number, r["delta_json"] as string, r["delta_hash"] as string, r["state_hash"] as string];
+          const e = entries[seq];
+          if (!e) throw new TamperDetectedError(`orphan delta at seq ${seq}`);
+          if (hashDeltaRawJson(dj) !== dh) throw new TamperDetectedError(`delta_hash mismatch at seq ${seq}`);
+          const bs = bSnapStmt.get(runId, baseBr, baseSeq) as Record<string, unknown> | undefined;
+          const be = bEntStmt.get(runId, baseBr, baseSeq) as Record<string, unknown> | undefined;
+          if (!bs || !be) throw new TamperDetectedError(`orphan delta base (${baseBr}@${baseSeq})`);
+          const [bsj, bsh] = [bs["state_json"] as string, bs["state_hash"] as string];
+          if (hashStateRawJson(bsj) !== bsh || bsh !== (be["state_hash"] as string)) throw new TamperDetectedError(`delta base tamper (${baseBr}@${baseSeq})`);
+          const recon = applyStateDelta(JSON.parse(canonicalizeRawJson(bsj)), JSON.parse(canonicalizeRawJson(dj)));
+          const rHash = hashStateRawJson(canonicalJson(recon));
+          if (rHash !== dsh || dsh !== e.state_hash) throw new TamperDetectedError(`delta state_hash mismatch at seq ${seq}`);
+        }
       }
     }
     for (let i = 0; i < entries.length; i++) {
@@ -146,6 +170,64 @@ export function diffJsonStates(left: unknown, right: unknown): StateDiffItem[] {
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function checkDepth(v: unknown, d: number): void {
+  if (d > MAX_JSON_DEPTH) throw new TamperDetectedError("delta depth exceeded");
+  if (Array.isArray(v)) for (const x of v) checkDepth(x, d + 1);
+  else if (isObj(v)) for (const k of Object.keys(v)) checkDepth(v[k], d + 1);
+}
+
+function navDelta(root: unknown, segs: readonly unknown[]): unknown {
+  if (segs.length > MAX_JSON_DEPTH) throw new TamperDetectedError("delta path depth exceeded");
+  let cur: unknown = root;
+  for (const s of segs) {
+    if (!isObj(s)) throw new TamperDetectedError("bad delta segment");
+    if (typeof s["k"] === "string" && isObj(cur) && Object.hasOwn(cur, s["k"])) cur = cur[s["k"]];
+    else if (typeof s["i"] === "number" && Number.isInteger(s["i"]) && Array.isArray(cur) && s["i"] >= 0 && s["i"] < cur.length) cur = cur[s["i"]];
+    else throw new TamperDetectedError("delta segment/type mismatch");
+  }
+  return cur;
+}
+
+export function applyStateDelta(base: unknown, ops: unknown): unknown {
+  if (!Array.isArray(ops)) throw new TamperDetectedError("delta ops must be array");
+  checkDepth(base, 0);
+  let root: unknown = structuredClone(base);
+  for (const raw of ops) {
+    if (!isObj(raw) || !Array.isArray(raw["path"])) throw new TamperDetectedError("bad delta op");
+    const path = raw["path"] as unknown[];
+    if (path.length > MAX_JSON_DEPTH) throw new TamperDetectedError("delta path depth exceeded");
+    if (raw["op"] === "truncate_array") {
+      const target = navDelta(root, path);
+      const len = raw["len"];
+      if (!Array.isArray(target) || typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > target.length) {
+        throw new TamperDetectedError("bad truncate_array");
+      }
+      target.length = len;
+    } else if (raw["op"] === "remove") {
+      if (path.length === 0) throw new TamperDetectedError("cannot remove root");
+      const last = path[path.length - 1];
+      const parent = navDelta(root, path.slice(0, -1));
+      if (!isObj(last) || typeof last["k"] !== "string" || !isObj(parent) || !Object.hasOwn(parent, last["k"])) {
+        throw new TamperDetectedError("bad remove op");
+      }
+      delete parent[last["k"]];
+    } else if (raw["op"] === "set") {
+      const val = raw["value"];
+      checkDepth(val, path.length);
+      if (path.length === 0) { root = structuredClone(val); continue; }
+      const last = path[path.length - 1];
+      const parent = navDelta(root, path.slice(0, -1));
+      if (isObj(last) && typeof last["k"] === "string" && isObj(parent)) parent[last["k"]] = structuredClone(val);
+      else if (isObj(last) && typeof last["i"] === "number" && Number.isInteger(last["i"]) && Array.isArray(parent) && last["i"] >= 0 && last["i"] <= parent.length) {
+        if (last["i"] === parent.length) parent.push(structuredClone(val));
+        else parent[last["i"]] = structuredClone(val);
+      } else throw new TamperDetectedError("bad set op");
+    } else throw new TamperDetectedError("unknown delta op");
+  }
+  canonicalJson(root);
+  return root;
+}
 
 function diffRec(path: string, l: unknown, r: unknown, out: StateDiffItem[]): void {
   if (l === r) return;
